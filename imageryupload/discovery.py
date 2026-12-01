@@ -39,6 +39,11 @@ class Flight:
     start_time: dt.datetime
     number: int
     mission_name: str | None
+    # SHA-256 of each file, filled in by manifest.build_manifest so that files are
+    # only read once even if the flight is packaged again in the same run.
+    checksums: dict[pl.Path, str] = dataclasses.field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @classmethod
     def from_path(cls, path: pl.Path | str) -> Flight:

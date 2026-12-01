@@ -3,6 +3,8 @@
 The order of steps guarantees the watcher never sees a half-finished mission:
 
 1. checksum every local file and build the manifest;
+   then, if the destination has a catalogue, check that the flights have not
+   been uploaded before;
 2. upload into ``<mission_id>.partial``, skipping files already uploaded by an
    earlier, interrupted attempt;
 3. write ``manifest.sha256`` and ``mission.yaml``;
@@ -24,13 +26,27 @@ import tqdm
 
 from .destinations import Destination
 from .discovery import Mission
-from .errors import MissionExistsError, VerificationError
-from .manifest import MANIFEST_FILE_NAME, ManifestEntry, build_manifest, format_manifest
+from .errors import (
+    AlreadyCataloguedError,
+    CatalogueUnavailableError,
+    MissionExistsError,
+    VerificationError,
+)
+from .manifest import (
+    MANIFEST_FILE_NAME,
+    ManifestEntry,
+    build_manifest,
+    flight_fingerprints,
+    format_manifest,
+)
 from .metadata import METADATA_FILE_NAME, UPLOAD_SECTION, dump_metadata
 
 READY_FILE_NAME = "READY"
 PARTIAL_SUFFIX = ".partial"
 VERIFY_MODES = ("size", "checksum", "none")
+CATALOGUE_PROTOCOL_VERSION = 1
+# Flights in missions with these catalogue statuses may be uploaded again.
+REUPLOADABLE_STATUSES = frozenset({"rejected"})
 
 
 @dataclasses.dataclass
@@ -49,6 +65,7 @@ def upload_mission(
     *,
     verify: str = "size",
     show_progress: bool = True,
+    check_catalogue: bool = True,
     log: Callable[[str], object] = print,
 ) -> UploadResult:
     """Upload one mission to ``destination`` and mark it READY.
@@ -56,6 +73,11 @@ def upload_mission(
     ``verify`` is ``"size"`` (compare file sizes), ``"checksum"`` (recompute
     checksums at the destination; slower, and runs ``sha256sum`` on the server)
     or ``"none"``.
+
+    If ``check_catalogue`` is true and the destination has a catalogue, raises
+    :class:`AlreadyCataloguedError` before uploading anything if any of the
+    mission's flights are already in it. If the catalogue cannot be reached, a
+    warning is logged and the upload goes ahead.
     """
     if verify not in VERIFY_MODES:
         raise ValueError(f"verify must be one of {VERIFY_MODES}; got {verify!r}")
@@ -76,6 +98,10 @@ def upload_mission(
     )
     with _progress_bar(mission.size, "Checksumming", show_progress) as bar:
         entries = build_manifest(mission, progress=bar.update)
+    fingerprints = flight_fingerprints(mission, entries)
+    if check_catalogue:
+        _check_catalogue(destination, mission, metadata, fingerprints, log)
+    metadata = _with_fingerprints(metadata, fingerprints)
 
     destination.makedirs(work_dir)
     existing_sizes = destination.file_sizes(work_dir)
@@ -122,6 +148,77 @@ def upload_mission(
     location = destination.describe(final_dir)
     log(f"Mission {mission_id} uploaded and marked READY at {location}")
     return UploadResult(mission_id, location, len(pending), skipped, pending_bytes)
+
+
+def _check_catalogue(
+    destination: Destination,
+    mission: Mission,
+    metadata: Mapping[str, Any],
+    fingerprints: dict[str, str],
+    log: Callable[[str], object],
+) -> None:
+    upload = metadata[UPLOAD_SECTION]
+    # Empty folders all share one fingerprint, so they cannot be matched.
+    flights = [
+        {"folder": flight.folder_name, "fingerprint": fingerprints[flight.folder_name]}
+        for flight in mission.flights
+        if flight.files
+    ]
+    if not flights:
+        return
+    request = {
+        "version": CATALOGUE_PROTOCOL_VERSION,
+        "mission_uid": upload.get("mission_uid"),
+        "flights": flights,
+    }
+    try:
+        response = destination.query_catalogue(request)
+    except CatalogueUnavailableError as error:
+        log(f"Warning: could not check the cluster catalogue for earlier uploads "
+            f"({error}). Uploading anyway.")
+        return
+    if response is None:
+        return
+
+    found = {item["fingerprint"]: (item["mission_code"], item["status"])
+             for item in response["flights"]}
+    known: dict[str, tuple[str, str]] = {}
+    for flight in flights:
+        match = found.get(flight["fingerprint"])
+        if match is None:
+            continue
+        code, status = match
+        if status in REUPLOADABLE_STATUSES:
+            log(f"{flight['folder']} was uploaded before as part of {code}, which was "
+                f"{status}; uploading it again.")
+        else:
+            known[flight["folder"]] = match
+    if not known:
+        return
+
+    new_folders = [f.folder_name for f in mission.flights if f.folder_name not in known]
+    details = "\n  ".join(
+        f"{folder} is in {code} ({status})" for folder, (code, status) in known.items()
+    )
+    mission_id = upload["mission_id"]
+    if new_folders:
+        summary = (f"{len(known)} of {len(mission.flights)} flights in {mission_id} are "
+                   "already in the cluster catalogue")
+    else:
+        summary = f"All flights in {mission_id} are already in the cluster catalogue"
+    raise AlreadyCataloguedError(f"{summary}:\n  {details}", known, new_folders)
+
+
+def _with_fingerprints(
+    metadata: Mapping[str, Any], fingerprints: dict[str, str]
+) -> dict[str, Any]:
+    """Copy of ``metadata`` with each flight's fingerprint added."""
+    upload = dict(metadata[UPLOAD_SECTION])
+    upload["flights"] = [
+        {**flight, "fingerprint": fingerprints.get(flight["folder"])}
+        for flight in upload.get("flights", [])
+    ]
+    return {**metadata, UPLOAD_SECTION: upload}
 
 
 def _mission_exists_error(

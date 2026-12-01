@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import getpass
 import pathlib as pl
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -83,6 +84,8 @@ def build_mission_metadata(
     )
     metadata[UPLOAD_SECTION] = {
         "mission_id": mission_id or mission.mission_id,
+        # Permanent identifier for the catalogue; never reused or changed.
+        "mission_uid": str(uuid.uuid4()),
         "uploaded_by": getpass.getuser(),
         "packaged_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "tool": f"imageryupload {__version__}",

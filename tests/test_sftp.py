@@ -74,15 +74,28 @@ class FakeStream(io.BytesIO):
         self.channel = FakeChannel(status)
 
 
+class FakeStdin:
+    def __init__(self, client):
+        self.client = client
+        self.channel = self
+
+    def write(self, data):
+        self.client.stdin_data += data
+
+    def shutdown_write(self):
+        pass
+
+
 class FakeClient:
     def __init__(self, stdout=b"", stderr=b"", status=0):
         self.result = (stdout, stderr, status)
         self.commands = []
+        self.stdin_data = ""
 
-    def exec_command(self, command):
+    def exec_command(self, command, timeout=None):
         self.commands.append(command)
         stdout, stderr, status = self.result
-        return None, FakeStream(stdout, status), FakeStream(stderr)
+        return FakeStdin(self), FakeStream(stdout, status), FakeStream(stderr)
 
     def close(self):
         pass

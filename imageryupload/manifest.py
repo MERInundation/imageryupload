@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import pathlib as pl
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from .discovery import Mission
 
@@ -40,16 +40,50 @@ def sha256_file(
 def build_manifest(
     mission: Mission, progress: Callable[[int], object] | None = None
 ) -> list[ManifestEntry]:
-    """Checksum every file in the mission. ``progress`` receives bytes read."""
-    return [
-        ManifestEntry(
-            path=relative_path,
-            size=local_path.stat().st_size,
-            sha256=sha256_file(local_path, progress),
-            source=local_path,
-        )
-        for relative_path, local_path in mission.files
-    ]
+    """Checksum every file in the mission. ``progress`` receives bytes read.
+
+    Checksums are cached on each flight, so building a manifest again for a
+    mission made from the same flights does not re-read the files.
+    """
+    entries = []
+    for flight in mission.flights:
+        for local_path in flight.files:
+            size = local_path.stat().st_size
+            checksum = flight.checksums.get(local_path)
+            if checksum is None:
+                checksum = flight.checksums[local_path] = sha256_file(local_path, progress)
+            elif progress is not None:
+                progress(size)
+            entries.append(
+                ManifestEntry(
+                    path=f"{flight.folder_name}/{local_path.relative_to(flight.path).as_posix()}",
+                    size=size,
+                    sha256=checksum,
+                    source=local_path,
+                )
+            )
+    return entries
+
+
+def flight_fingerprint(checksums: Iterable[str]) -> str:
+    """Identify a flight folder by its contents.
+
+    The fingerprint is the SHA-256 of the folder's file checksums (lower-case
+    hex), sorted, each followed by a newline. File names do not affect it, so a
+    folder copied or renamed elsewhere has the same fingerprint. The cluster
+    must compute it the same way from its own records; see
+    ``docs/catalogue-check.md``.
+    """
+    text = "".join(f"{checksum.lower()}\n" for checksum in sorted(c.lower() for c in checksums))
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def flight_fingerprints(mission: Mission, entries: list[ManifestEntry]) -> dict[str, str]:
+    """``{flight folder name: fingerprint}`` for every flight in the mission."""
+    by_folder: dict[str, list[str]] = {flight.folder_name: [] for flight in mission.flights}
+    for entry in entries:
+        by_folder[entry.path.split("/", 1)[0]].append(entry.sha256)
+    return {folder: flight_fingerprint(checksums) for folder, checksums in by_folder.items()}
 
 
 def format_manifest(entries: list[ManifestEntry]) -> str:

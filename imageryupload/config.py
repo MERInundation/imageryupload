@@ -26,6 +26,9 @@ class Config:
     remote_root: str = DEFAULT_REMOTE_ROOT
     key_filename: str | None = None
     operator: str | None = None
+    # Command run on the cluster to check for earlier uploads; see
+    # docs/catalogue-check.md. No check is made if it is not set.
+    catalogue_command: str | None = None
 
 
 def default_config_path() -> pl.Path:

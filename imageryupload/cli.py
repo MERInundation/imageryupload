@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
 import getpass
 import pathlib as pl
 import re
 import sys
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from .config import Config, default_config_path, load_config, save_config
 from .destinations import Destination, LocalDestination, SFTPDestination
 from .discovery import Mission, find_flights, group_flights
 from .errors import (
+    AlreadyCataloguedError,
     ConfigError,
     ImageryUploadError,
     MetadataError,
@@ -110,6 +112,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-input", action="store_true", help="Never prompt; fail if details are missing"
     )
     upload.add_argument("--no-progress", action="store_true", help="Hide progress bars")
+    upload.add_argument(
+        "--skip-catalogue-check",
+        action="store_true",
+        help="Upload even if the flights are already in the cluster catalogue",
+    )
     target = upload.add_mutually_exclusive_group()
     target.add_argument("--remote-root", help="Override the cluster folder from settings")
     target.add_argument(
@@ -128,6 +135,11 @@ def _build_parser() -> argparse.ArgumentParser:
     config.add_argument("--remote-root", help="Incoming folder on the cluster")
     config.add_argument("--key-filename", help="SSH private key file, if not in ~/.ssh")
     config.add_argument("--operator", help="Default drone operator name")
+    config.add_argument(
+        "--catalogue-command",
+        help="Command run on the cluster to check for earlier uploads "
+        "(see docs/catalogue-check.md); use '' to turn the check off",
+    )
     config.set_defaults(func=_config)
     return parser
 
@@ -236,8 +248,10 @@ def _upload(args: argparse.Namespace) -> int:
     import paramiko
 
     not_uploaded: list[str] = []
+    queue = collections.deque(prepared)
     with _open_destination(args, config) as destination:
-        for mission, metadata in prepared:
+        while queue:
+            mission, metadata = queue.popleft()
             mission_id = metadata[UPLOAD_SECTION]["mission_id"]
             print()
             try:
@@ -247,7 +261,20 @@ def _upload(args: argparse.Namespace) -> int:
                     destination,
                     verify=args.verify,
                     show_progress=not args.no_progress,
+                    check_catalogue=not args.skip_catalogue_check,
                 )
+            except AlreadyCataloguedError as error:
+                if not error.new_folders:
+                    print(f"{error}\nSkipping {mission_id}.")
+                    continue
+                print(error)
+                addition = _addition_for_new_flights(mission, metadata, error, interactive)
+                if addition == "declined":
+                    print(f"Skipping {mission_id}.")
+                elif addition is None:
+                    not_uploaded.append(mission_id)
+                else:
+                    queue.appendleft(addition)
             except MissionExistsError as error:
                 # Re-running after an interruption must get past missions that
                 # finished last time, so these are skipped rather than fatal.
@@ -272,6 +299,50 @@ def _upload(args: argparse.Namespace) -> int:
         )
         return 1
     return 0
+
+
+def _addition_for_new_flights(
+    mission: Mission,
+    metadata: dict[str, Any],
+    error: AlreadyCataloguedError,
+    interactive: bool,
+) -> tuple[Mission, dict[str, Any]] | Literal["declined"] | None:
+    """Offer to upload only a mission's new flights, as an addition to the
+    catalogued mission holding the rest.
+
+    Returns the addition to upload, ``"declined"`` if the user said no, or None
+    if the addition cannot be offered (the reason has been printed).
+    """
+    new = ", ".join(error.new_folders)
+    codes = sorted({code for code, _ in error.known.values()})
+    if len(codes) > 1 or not MISSION_ID_PATTERN.fullmatch(codes[0]):
+        print(
+            f"Error: the known flights belong to more than one mission ({', '.join(codes)}). "
+            f"Move the new flights ({new}) to their own folder and upload them with "
+            "--add-to-mission.",
+            file=sys.stderr,
+        )
+        return None
+    code = codes[0]
+    if not interactive:
+        print(
+            f"Error: to upload only the new flights ({new}) as an addition to {code}, "
+            "run the same command without --no-input, or move them to their own folder "
+            f"and upload them with --add-to-mission {code}.",
+            file=sys.stderr,
+        )
+        return None
+
+    answer = input(f"Upload only the new flights ({new}) as an addition to {code}? [y/N]: ")
+    if answer.strip().lower() not in ("y", "yes"):
+        return "declined"
+    addition = Mission(
+        mission.name, [f for f in mission.flights if f.folder_name in error.new_folders]
+    )
+    addition_id = f"{code}_add_{addition.start_time:%Y%m%d%H%M}"
+    fields = {k: v for k, v in metadata.items() if k != UPLOAD_SECTION}
+    fields["add_to_mission"] = code
+    return addition, build_mission_metadata(addition, fields, mission_id=addition_id)
 
 
 def _select_missions(missions: list[Mission], selectors: list[str] | None) -> list[Mission]:
@@ -342,6 +413,7 @@ def _open_destination(args: argparse.Namespace, config: Config) -> Destination:
         username=config.username or getpass.getuser(),
         port=config.port,
         key_filename=config.key_filename,
+        catalogue_command=config.catalogue_command,
     )
     print(f"\nConnecting to {options['username']}@{config.host}")
     try:
@@ -374,12 +446,16 @@ def _config(args: argparse.Namespace) -> int:
     config = load_config(path)
     changes = {
         name: getattr(args, name)
-        for name in ("host", "port", "username", "remote_root", "key_filename", "operator")
+        for name in (
+            "host", "port", "username", "remote_root", "key_filename", "operator",
+            "catalogue_command",
+        )
         if getattr(args, name) is not None
     }
     if changes:
         for name, value in changes.items():
-            setattr(config, name, value)
+            # An empty value clears the setting.
+            setattr(config, name, value if value != "" else None)
         save_config(config, path)
         print(f"Saved settings to {path}")
     else:

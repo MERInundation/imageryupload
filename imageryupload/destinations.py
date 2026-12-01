@@ -7,17 +7,20 @@ forward slashes, e.g. ``"2026-11-20_LakeX/DJI_202611201030_001_LakeX/DJI_0001.JP
 from __future__ import annotations
 
 import abc
+import json
 import pathlib as pl
 import posixpath
 import shlex
 import shutil
 import stat
 from collections.abc import Callable
+from typing import Any
 
-from .errors import UploadError
+from .errors import CatalogueUnavailableError, UploadError
 from .manifest import parse_manifest, sha256_file
 
 Progress = Callable[[int], object]
+CATALOGUE_TIMEOUT = 60  # seconds
 
 
 class Destination(abc.ABC):
@@ -53,6 +56,15 @@ class Destination(abc.ABC):
     @abc.abstractmethod
     def verify_checksums(self, directory: str, manifest_name: str) -> list[str]:
         """Check files in ``directory`` against its manifest; return failed paths."""
+
+    def query_catalogue(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        """Ask the cluster catalogue which of the request's flights it already has.
+
+        Returns the parsed response (see ``docs/catalogue-check.md``), or None if
+        this destination has no catalogue to ask. Raises
+        :class:`CatalogueUnavailableError` if the catalogue could not be checked.
+        """
+        return None
 
     def close(self) -> None:
         pass
@@ -130,7 +142,12 @@ class SFTPDestination(Destination):
     Authentication uses, in order: a running SSH agent, keys in ``~/.ssh``,
     ``key_filename``, then ``password``. The server must already be in
     ``~/.ssh/known_hosts``; unknown hosts are refused rather than trusted blindly.
+
+    If ``catalogue_command`` is given, :meth:`query_catalogue` runs it on the
+    cluster to check for flights that were uploaded before.
     """
+
+    catalogue_command: str | None = None
 
     def __init__(
         self,
@@ -142,10 +159,12 @@ class SFTPDestination(Destination):
         password: str | None = None,
         key_filename: str | None = None,
         timeout: float = 30,
+        catalogue_command: str | None = None,
     ):
         import paramiko
 
         self.host = host
+        self.catalogue_command = catalogue_command
         self.root = root.rstrip("/") or "/"
         self._client = paramiko.SSHClient()
         self._client.load_system_host_keys()
@@ -255,6 +274,53 @@ class SFTPDestination(Destination):
             )
         return failed
 
+    def query_catalogue(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.catalogue_command:
+            return None
+        import paramiko
+
+        try:
+            stdin, stdout, stderr = self._client.exec_command(
+                self.catalogue_command, timeout=CATALOGUE_TIMEOUT
+            )
+            stdin.write(json.dumps(request))
+            stdin.channel.shutdown_write()
+            output = stdout.read().decode(errors="replace")
+            errors = stderr.read().decode(errors="replace")
+            status = stdout.channel.recv_exit_status()
+        except (OSError, EOFError, paramiko.SSHException) as error:
+            raise CatalogueUnavailableError(
+                f"could not run {self.catalogue_command!r} on {self.host}: "
+                f"{error or type(error).__name__}"
+            ) from None
+        if status != 0:
+            raise CatalogueUnavailableError(
+                f"{self.catalogue_command!r} on {self.host} exited with status {status}: "
+                f"{(errors.strip() or output.strip())[:500]}"
+            )
+        return parse_catalogue_response(output)
+
     def close(self) -> None:
         self._sftp.close()
         self._client.close()
+
+
+def parse_catalogue_response(text: str) -> dict[str, Any]:
+    """Parse and check a catalogue response; see ``docs/catalogue-check.md``."""
+    try:
+        response = json.loads(text)
+    except ValueError:
+        raise CatalogueUnavailableError(
+            f"the catalogue reply is not valid JSON: {text.strip()[:200]!r}"
+        ) from None
+    flights = response.get("flights") if isinstance(response, dict) else None
+    if not isinstance(flights, list) or not all(
+        isinstance(item, dict)
+        and all(isinstance(item.get(key), str) for key in ("fingerprint", "mission_code", "status"))
+        for item in flights
+    ):
+        raise CatalogueUnavailableError(
+            "the catalogue reply must be an object with a 'flights' list of objects "
+            "with 'fingerprint', 'mission_code' and 'status' strings"
+        )
+    return response

@@ -5,6 +5,8 @@ __version__ = "0.1.0"
 from .destinations import Destination, LocalDestination, SFTPDestination
 from .discovery import Flight, Mission, find_flights, group_flights
 from .errors import (
+    AlreadyCataloguedError,
+    CatalogueUnavailableError,
     ConfigError,
     ImageryUploadError,
     MetadataError,
@@ -17,6 +19,8 @@ from .upload import UploadResult, upload_mission
 
 __all__ = [
     "PURPOSES",
+    "AlreadyCataloguedError",
+    "CatalogueUnavailableError",
     "ConfigError",
     "Destination",
     "Flight",

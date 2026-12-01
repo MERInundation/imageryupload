@@ -63,6 +63,19 @@ added to your `~/.ssh/known_hosts`. `imageryupload` refuses unknown hosts. If
 you use SSH keys or an SSH agent, they are used automatically. Otherwise you
 are asked for your password.
 
+### Checking for earlier uploads
+
+Once the cluster provides a catalogue check command, set it so that missions
+already in the catalogue are not uploaded again:
+
+```console
+imageryupload config --catalogue-command "/path/on/cluster/to/check-command"
+```
+
+Use `--catalogue-command ""` to turn the check off again. Until it is set, no
+check is made. See [docs/catalogue-check.md](docs/catalogue-check.md) for what
+the cluster side must provide.
+
 ## Uploading
 
 See which missions are in a folder:
@@ -94,6 +107,7 @@ Useful options:
 | `--verify checksum` | Recompute checksums on the cluster after uploading (slower; the default only compares file sizes) |
 | `--to-folder PATH` | Upload to a local or mapped-drive folder instead of the cluster |
 | `--max-gap-hours N` | Change how far apart same-named flights can be and still form one mission |
+| `--skip-catalogue-check` | Upload even if the flights are already in the cluster catalogue |
 
 Purposes are `inundation`, `waterbirds`, `vegetation` and `general`.
 
@@ -102,6 +116,133 @@ Purposes are `inundation`, `waterbirds`, `vegetation` and `general`.
 Manually flown flights produce folders without a mission name, such as
 `DJI_202611201300_003`. They are listed and skipped. Add a name to the end of
 the folder name (for example `DJI_202611201300_003_LakeX`) to include them.
+
+## How it works
+
+### From flight folders to missions
+
+A flight folder name such as `DJI_202611201030_001_LakeX` gives the flight's
+start time (`2026-11-20 10:30`, in the drone's local time), its number (`001`)
+and the mission name (`LakeX`). The tool searches the source folder and its
+subfolders for these names. It does not look inside a flight folder for more
+flights. Operating system files such as `Thumbs.db` are ignored.
+
+Flights with the same mission name form one mission, unless consecutive
+flights start more than 12 hours apart (`--max-gap-hours`), in which case a new
+mission starts. Each mission gets an ID made from its first flight's date and
+its name, for example `2026-11-20_LakeX`. In the unlikely case of two
+same-named missions on the same day, the start time is added
+(`2026-11-20_LakeX_0700`).
+
+### What happens during an upload
+
+For each mission, `imageryupload upload`:
+
+1. **Checks whether the mission is already there.** If `<mission_id>` exists
+   at the destination with a `READY` file and the same files, the mission is
+   skipped. If it holds different files, the mission is reported as a clash and
+   not uploaded; the other missions carry on.
+2. **Checksums every local file** (SHA-256) to build the manifest, and
+   computes a fingerprint for each flight folder from its file checksums.
+   - **Checks the cluster catalogue**, if a catalogue command is set. If all of
+     the mission's flights are already in the catalogue, the mission is
+     skipped. If only some are, you are offered to upload just the new flights
+     as an addition to the existing mission. Flights from a mission that was
+     rejected can be uploaded again. If the catalogue can't be reached, you
+     get a warning and the upload goes ahead.
+3. **Uploads into a staging folder**, `<mission_id>.partial`. Files already
+   there at the right size, from an earlier interrupted attempt, are skipped.
+   Files there that are not part of the mission are removed.
+4. **Writes `manifest.sha256` and `mission.yaml`.**
+5. **Verifies the upload**, by comparing file sizes (default), by recomputing
+   checksums on the cluster (`--verify checksum`), or not at all
+   (`--verify none`). Files that fail are deleted so the next run sends them
+   again.
+6. **Renames** `<mission_id>.partial` to `<mission_id>`.
+7. **Writes an empty `READY` file.** This is always the last step, so the
+   ingest watcher never sees a mission that is incomplete or unverified.
+
+Because of this order, running the same command again after any failure
+continues where it stopped: finished missions are skipped, and only missing or
+damaged files are sent. If the connection drops, the tool says so and stops.
+
+### How files are transferred
+
+Uploads to the cluster use **SFTP over SSH**, implemented by the
+[Paramiko](https://www.paramiko.org/) Python library. No external programs such
+as `ssh`, `scp` or `rsync` are needed, so it works the same on Windows, macOS
+and Linux. Everything is encrypted by SSH.
+
+- **Connecting.** One SSH connection, with one SFTP session on it, is opened
+  for the whole run and shared by all missions. The cluster's host key must
+  already be in `~/.ssh/known_hosts`; unknown hosts are refused. Login is tried
+  with a running SSH agent, then keys in `~/.ssh`, then the `key_filename`
+  setting, and finally a password prompt.
+- **Sending files.** Files are sent one at a time with SFTP `put`, which
+  streams each file in chunks and reports progress for the progress bar
+  ([tqdm](https://tqdm.github.io/)). After each file, its size on the cluster
+  is checked against the original. File modification times are not copied.
+- **Other operations.** Folders are created, listed (to find files already
+  uploaded) and renamed, and the small files (`manifest.sha256`,
+  `mission.yaml`, `READY`) written, through the same SFTP session. Renaming a
+  folder within the incoming folder is a single, instant step on the cluster.
+- **Checksums.** Local checksums are computed in Python (`hashlib`, SHA-256).
+  With `--verify checksum`, the tool runs `sha256sum --check manifest.sha256`
+  on the cluster over the same SSH connection, so files are checked where they
+  are rather than downloaded again. This needs an account that can run
+  commands, not an SFTP-only account.
+
+With `--to-folder`, files are copied with ordinary Python file operations
+instead, in 4 MB chunks, and their modification times are kept.
+
+### `mission.yaml`
+
+The details you provide come first:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `mission_name` | yes | Descriptive name; defaults to the DJI mission name |
+| `site` | yes | Monitoring site |
+| `project` | no | Project the survey belongs to |
+| `purpose` | yes | `inundation`, `waterbirds`, `vegetation` or `general` |
+| `operator` | yes | Drone pilot; defaults to the operator in your settings |
+| `recipe` | no | Processing recipe; `default` if not given |
+| `add_to_mission` | no | The earlier mission these flights belong to, when using `--add-to-mission` |
+
+Values come from your settings, then a `--metadata` file, then command-line
+options, each overriding the one before; anything required that is still
+missing is asked for. Extra fields in a `--metadata` file, such as
+`water_level`, are written as they are.
+
+An `upload` section is added automatically. It records the mission ID, a
+`mission_uid` (a random UUID that permanently identifies the mission in the
+catalogue), who uploaded it (their login name on the uploading computer), when
+it was packaged, the tool version, the first and last flight start times, file
+counts and sizes, and for each flight its folder name, number, start time, file
+count, size and fingerprint. Flight times are in the drone's local time,
+without a time zone.
+
+A flight's fingerprint is a checksum of its files' checksums. It identifies the
+flight by its contents, so the same flight is recognised even if it is packaged
+under a different name. See [docs/catalogue-check.md](docs/catalogue-check.md)
+for the exact definition.
+
+### Package layout
+
+| Module | Responsibility |
+| --- | --- |
+| `discovery.py` | Finds flight folders and groups them into missions |
+| `metadata.py` | Builds and validates `mission.yaml` |
+| `manifest.py` | Computes checksums and flight fingerprints, and reads and writes `manifest.sha256` |
+| `destinations.py` | Where missions are uploaded: `LocalDestination` (a folder) or `SFTPDestination` (the cluster, including the catalogue check) |
+| `upload.py` | Runs the upload steps above for one mission |
+| `config.py` | Reads and writes your settings file |
+| `cli.py` | The `imageryupload` command |
+| `errors.py` | Errors reported to the user as plain messages |
+
+Settings are stored in `%APPDATA%\imageryupload\config.toml` on Windows and
+`~/.config/imageryupload/config.toml` elsewhere. Set the `IMAGERYUPLOAD_CONFIG`
+environment variable to use a different file.
 
 ## Python API
 

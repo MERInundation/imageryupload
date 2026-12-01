@@ -29,6 +29,26 @@ class MissionExistsError(UploadError):
         self.same_files = same_files
 
 
+class AlreadyCataloguedError(UploadError):
+    """Some or all of a mission's flights are already in the cluster catalogue.
+
+    ``known`` maps each flight folder found in the catalogue to the
+    ``(mission_code, status)`` of the mission holding it. ``new_folders`` lists
+    the mission's flight folders that are not in the catalogue.
+    """
+
+    def __init__(
+        self, message: str, known: dict[str, tuple[str, str]], new_folders: list[str]
+    ):
+        super().__init__(message)
+        self.known = known
+        self.new_folders = new_folders
+
+
+class CatalogueUnavailableError(ImageryUploadError):
+    """The cluster catalogue could not be checked."""
+
+
 class VerificationError(UploadError):
     """Uploaded files did not match the local originals."""
 
