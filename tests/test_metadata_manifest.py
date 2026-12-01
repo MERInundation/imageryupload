@@ -16,12 +16,12 @@ def mission(source):
 
 
 def test_metadata_contains_user_and_flight_details(mission, fields):
-    metadata = build_mission_metadata(mission, {**fields, "mission_name": "Lake X survey", "water_level": 1.2})
+    metadata = build_mission_metadata(mission, {**fields, "mission_name": "Lake X survey", "notes": "windy"})
     assert list(metadata)[:7] == [
         "mission_name", "site", "project", "purpose", "operator", "recipe", "add_to_mission"
     ]
     assert metadata["recipe"] == "default"
-    assert metadata["water_level"] == 1.2
+    assert metadata["notes"] == "windy"
     upload = metadata["upload"]
     assert upload["mission_id"] == "2026-11-20_LakeX"
     assert upload["flight_count"] == 2

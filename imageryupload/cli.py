@@ -96,6 +96,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="YAML_FILE",
         help="YAML file of field values, e.g. a team template; options override it",
     )
+    fields.add_argument(
+        "--timezone",
+        metavar="ZONE",
+        help="Time zone of the flights, e.g. Australia/Brisbane (default: found from "
+        "the GPS position in the images)",
+    )
     upload.add_argument(
         "--verify",
         choices=VERIFY_MODES,
@@ -236,7 +242,17 @@ def _upload(args: argparse.Namespace) -> int:
             # Based on the flights rather than the clock, so running the same
             # command again resumes the same upload instead of starting a new one.
             mission_id = f"{args.add_to_mission}_add_{mission.start_time:%Y%m%d%H%M}"
-        prepared.append((mission, build_mission_metadata(mission, fields, mission_id=mission_id)))
+        metadata = build_mission_metadata(
+            mission, fields, mission_id=mission_id, timezone=args.timezone
+        )
+        if metadata[UPLOAD_SECTION]["timezone"] is None:
+            print(
+                f"Warning: no GPS position was found in the images of {mission_id}, so "
+                "its flight times are recorded without a time zone. Use --timezone "
+                "(e.g. --timezone Australia/Sydney) to set it.",
+                file=sys.stderr,
+            )
+        prepared.append((mission, metadata))
 
     if args.dry_run:
         for mission, metadata in prepared:
@@ -342,7 +358,10 @@ def _addition_for_new_flights(
     addition_id = f"{code}_add_{addition.start_time:%Y%m%d%H%M}"
     fields = {k: v for k, v in metadata.items() if k != UPLOAD_SECTION}
     fields["add_to_mission"] = code
-    return addition, build_mission_metadata(addition, fields, mission_id=addition_id)
+    return addition, build_mission_metadata(
+        addition, fields, mission_id=addition_id,
+        timezone=metadata[UPLOAD_SECTION].get("timezone"),
+    )
 
 
 def _select_missions(missions: list[Mission], selectors: list[str] | None) -> list[Mission]:

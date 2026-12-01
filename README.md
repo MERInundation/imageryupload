@@ -101,7 +101,8 @@ Useful options:
 | Option | Purpose |
 | --- | --- |
 | `--mission NAME_OR_ID` | Upload only this mission; repeat for several |
-| `--metadata FILE.yaml` | Read field values from a file, e.g. a team template. Extra fields such as `water_level` are kept |
+| `--metadata FILE.yaml` | Read field values from a file, e.g. a team template |
+| `--timezone ZONE` | Time zone of the flights, e.g. `Australia/Brisbane`, if it cannot be found from the images' GPS positions or is wrong |
 | `--add-to-mission MISSION_ID` | Upload a forgotten flight folder as an addition to an earlier mission. It is uploaded as `<MISSION_ID>_add_<first flight start time>` |
 | `--dry-run` | Show the missions and `mission.yaml` without uploading |
 | `--verify checksum` | Recompute checksums on the cluster after uploading (slower; the default only compares file sizes) |
@@ -211,16 +212,35 @@ The details you provide come first:
 
 Values come from your settings, then a `--metadata` file, then command-line
 options, each overriding the one before; anything required that is still
-missing is asked for. Extra fields in a `--metadata` file, such as
-`water_level`, are written as they are.
+missing is asked for. Any other fields in a `--metadata` file are written as
+they are.
 
 An `upload` section is added automatically. It records the mission ID, a
 `mission_uid` (a random UUID that permanently identifies the mission in the
 catalogue), who uploaded it (their login name on the uploading computer), when
-it was packaged, the tool version, the first and last flight start times, file
-counts and sizes, and for each flight its folder name, number, start time, file
-count, size and fingerprint. Flight times are in the drone's local time,
-without a time zone.
+it was packaged, the tool version, the time zone, the first and last flight
+start times, file counts and sizes, and for each flight its folder name,
+number, start time, latitude and longitude, file count, size and fingerprint.
+
+### Time zones
+
+DJI drones record local time without a time zone. The drone's clock is assumed
+to show the correct local time, and the time zone is worked out from where the
+flights were flown:
+
+1. The GPS position is read from the first image in each flight that has one.
+   DJI writes it into the XMP metadata of its JPG, DNG and TIFF images.
+2. The time zone at that position is looked up, for example
+   `Australia/Sydney` (AEST/AEDT, with daylight saving) or
+   `Australia/Brisbane` (AEST all year).
+3. Every flight time is written with its UTC offset, for example
+   `2026-11-20T10:30:00+11:00`. `timezone` and `timezone_abbreviation` (such
+   as `AEDT`) are recorded in the `upload` section.
+
+If no image has a GPS position, the times are written without an offset and
+you get a warning. Use `--timezone Australia/Sydney` (or another IANA time zone
+name) to set it yourself; this also overrides the time zone found from the
+images.
 
 A flight's fingerprint is a checksum of its files' checksums. It identifies the
 flight by its contents, so the same flight is recognised even if it is packaged
@@ -233,6 +253,7 @@ for the exact definition.
 | --- | --- |
 | `discovery.py` | Finds flight folders and groups them into missions |
 | `metadata.py` | Builds and validates `mission.yaml` |
+| `location.py` | Reads GPS positions from images and finds the time zone there |
 | `manifest.py` | Computes checksums and flight fingerprints, and reads and writes `manifest.sha256` |
 | `destinations.py` | Where missions are uploaded: `LocalDestination` (a folder) or `SFTPDestination` (the cluster, including the catalogue check) |
 | `upload.py` | Runs the upload steps above for one mission |
@@ -262,6 +283,11 @@ upload_mission(mission, metadata, LocalDestination(r"D:\incoming"))
 ```
 
 Use `SFTPDestination(host, root, username=...)` to upload to the cluster.
+
+[examples/copy_mission_to_local_folder.ipynb](examples/copy_mission_to_local_folder.ipynb)
+walks through these steps and copies a mission to a local folder, so you can
+see exactly what the cluster would receive. It can create small demo flight
+folders if you have no drone data to hand.
 
 ## Development
 
