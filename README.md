@@ -25,8 +25,8 @@ It only handles uploading. Archiving and processing happen on the cluster.
    ingest watcher only picks up folders containing `READY`, so it never sees a
    half-finished upload.
 
-If an upload is interrupted, run the same command again: files already uploaded
-are skipped.
+If an upload is interrupted, run the same command again: missions that finished
+and files already uploaded are skipped.
 
 Resulting layout on the cluster:
 
@@ -89,7 +89,7 @@ Useful options:
 | --- | --- |
 | `--mission NAME_OR_ID` | Upload only this mission; repeat for several |
 | `--metadata FILE.yaml` | Read field values from a file, e.g. a team template. Extra fields such as `water_level` are kept |
-| `--add-to-mission MISSION_ID` | Upload a forgotten flight folder as an addition to an earlier mission |
+| `--add-to-mission MISSION_ID` | Upload a forgotten flight folder as an addition to an earlier mission. It is uploaded as `<MISSION_ID>_add_<first flight start time>` |
 | `--dry-run` | Show the missions and `mission.yaml` without uploading |
 | `--verify checksum` | Recompute checksums on the cluster after uploading (slower; the default only compares file sizes) |
 | `--to-folder PATH` | Upload to a local or mapped-drive folder instead of the cluster |

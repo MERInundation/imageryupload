@@ -98,3 +98,26 @@ def test_corrupted_file_is_detected_and_removed(prepared, incoming):
 
     result = upload(prepared, LocalDestination(incoming), verify="checksum")
     assert result.uploaded_files == 1
+
+
+def test_files_from_an_earlier_attempt_that_are_not_in_the_mission_are_removed(prepared, incoming):
+    stale = incoming / "2026-11-20_LakeX.partial" / "DJI_202611190900_001_LakeX" / "old.JPG"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"from a different grouping")
+    upload(prepared, LocalDestination(incoming))
+    mission_dir = incoming / "2026-11-20_LakeX"
+    assert not (mission_dir / "DJI_202611190900_001_LakeX" / "old.JPG").exists()
+    assert len(parse_manifest((mission_dir / "manifest.sha256").read_text())) == 4
+
+
+def test_existing_mission_reports_whether_it_has_the_same_files(prepared, incoming):
+    upload(prepared, LocalDestination(incoming))
+    with pytest.raises(MissionExistsError) as error:
+        upload(prepared, LocalDestination(incoming))
+    assert error.value.same_files
+
+    (incoming / "2026-11-20_LakeX" / "DJI_202611201030_001_LakeX" / "DJI_0001.JPG").unlink()
+    with pytest.raises(MissionExistsError) as error:
+        upload(prepared, LocalDestination(incoming))
+    assert not error.value.same_files
+    assert "rename its flight folders" in str(error.value)

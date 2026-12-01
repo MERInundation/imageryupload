@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import getpass
 import pathlib as pl
+import re
 import sys
 from collections.abc import Sequence
 from typing import Any
@@ -13,11 +14,19 @@ from typing import Any
 from .config import Config, default_config_path, load_config, save_config
 from .destinations import Destination, LocalDestination, SFTPDestination
 from .discovery import Mission, find_flights, group_flights
-from .errors import ConfigError, ImageryUploadError, MetadataError
+from .errors import (
+    ConfigError,
+    ImageryUploadError,
+    MetadataError,
+    MissionExistsError,
+    UploadError,
+    VerificationError,
+)
 from .metadata import (
     FIELD_LABELS,
     PURPOSES,
     REQUIRED_FIELDS,
+    UPLOAD_SECTION,
     build_mission_metadata,
     dump_metadata,
     load_metadata_template,
@@ -26,6 +35,8 @@ from .upload import VERIFY_MODES, format_size, upload_mission
 
 # Command-line options that set mission.yaml fields.
 FIELD_OPTIONS = ("mission_name", "site", "project", "purpose", "operator", "recipe")
+# Mission IDs are folder names, made of the characters discovery.safe_name keeps.
+MISSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -179,10 +190,18 @@ def _upload(args: argparse.Namespace) -> int:
     _print_missions(args.source, missions, unnamed)
     if not missions:
         return 1
-    if args.add_to_mission and len(missions) > 1:
-        raise MetadataError(
-            "--add-to-mission can only be used with one mission; choose it with --mission."
-        )
+    if args.add_to_mission is not None:
+        if len(missions) > 1:
+            raise MetadataError(
+                "--add-to-mission can only be used with one mission; choose it with --mission."
+            )
+        # The ID becomes a folder name at the destination, so it must not contain
+        # path separators or "..".
+        if not MISSION_ID_PATTERN.fullmatch(args.add_to_mission):
+            raise MetadataError(
+                f"--add-to-mission {args.add_to_mission!r} is not a valid mission ID; "
+                "use the ID shown by 'imageryupload scan', e.g. 2026-11-20_LakeX."
+            )
 
     base_fields: dict[str, Any] = {}
     if config.operator:
@@ -193,16 +212,18 @@ def _upload(args: argparse.Namespace) -> int:
     for name in FIELD_OPTIONS:
         if (value := getattr(args, name)) is not None:
             base_fields[name] = value
-    if args.add_to_mission:
+    if args.add_to_mission is not None:
         base_fields["add_to_mission"] = args.add_to_mission
 
     interactive = sys.stdin.isatty() and not args.no_input
-    prepared = []
+    prepared: list[tuple[Mission, dict[str, Any]]] = []
     for mission in missions:
         fields = _complete_fields(mission, base_fields, interactive)
         mission_id = mission.mission_id
-        if args.add_to_mission:
-            mission_id = f"{args.add_to_mission}_add_{dt.datetime.now():%Y%m%d%H%M%S}"
+        if args.add_to_mission is not None:
+            # Based on the flights rather than the clock, so running the same
+            # command again resumes the same upload instead of starting a new one.
+            mission_id = f"{args.add_to_mission}_add_{mission.start_time:%Y%m%d%H%M}"
         prepared.append((mission, build_mission_metadata(mission, fields, mission_id=mission_id)))
 
     if args.dry_run:
@@ -212,16 +233,44 @@ def _upload(args: argparse.Namespace) -> int:
         print("\nDry run: nothing was uploaded.")
         return 0
 
+    import paramiko
+
+    not_uploaded: list[str] = []
     with _open_destination(args, config) as destination:
         for mission, metadata in prepared:
+            mission_id = metadata[UPLOAD_SECTION]["mission_id"]
             print()
-            upload_mission(
-                mission,
-                metadata,
-                destination,
-                verify=args.verify,
-                show_progress=not args.no_progress,
-            )
+            try:
+                upload_mission(
+                    mission,
+                    metadata,
+                    destination,
+                    verify=args.verify,
+                    show_progress=not args.no_progress,
+                )
+            except MissionExistsError as error:
+                # Re-running after an interruption must get past missions that
+                # finished last time, so these are skipped rather than fatal.
+                if error.same_files:
+                    print(f"{error} Skipping it.")
+                else:
+                    print(f"Error: {error}", file=sys.stderr)
+                    not_uploaded.append(mission_id)
+            except VerificationError as error:
+                print(f"Error: {error}", file=sys.stderr)
+                not_uploaded.append(mission_id)
+            except (OSError, EOFError, paramiko.SSHException) as error:
+                # The connection or destination is unusable, so stop here.
+                raise UploadError(
+                    f"The upload of {mission_id} stopped: {error or type(error).__name__}. "
+                    "Run the same command again to resume."
+                ) from None
+    if not_uploaded:
+        print(
+            f"\n{len(not_uploaded)} mission(s) were not uploaded: {', '.join(not_uploaded)}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

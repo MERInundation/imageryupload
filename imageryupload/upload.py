@@ -64,11 +64,7 @@ def upload_mission(
     final_dir = mission_id
     if destination.exists(final_dir):
         if destination.exists(f"{final_dir}/{READY_FILE_NAME}"):
-            raise MissionExistsError(
-                f"Mission {mission_id} has already been uploaded to "
-                f"{destination.describe(final_dir)}. If this is a different survey, "
-                "give it another mission name."
-            )
+            raise _mission_exists_error(mission, mission_id, destination, final_dir)
         # A previous attempt renamed the folder but stopped before writing READY.
         work_dir = final_dir
     else:
@@ -83,6 +79,16 @@ def upload_mission(
 
     destination.makedirs(work_dir)
     existing_sizes = destination.file_sizes(work_dir)
+    # Files from an earlier attempt that are not part of this mission (for
+    # example after regrouping flights) would otherwise end up in the final
+    # folder without being listed in the manifest.
+    expected = {entry.path for entry in entries} | {MANIFEST_FILE_NAME, METADATA_FILE_NAME}
+    stale = sorted(set(existing_sizes) - expected)
+    if stale:
+        log(f"Removing {len(stale)} file(s) left by an earlier attempt that are not "
+            f"part of this mission: {', '.join(stale[:5])}{' ...' if len(stale) > 5 else ''}")
+        for path in stale:
+            destination.remove(f"{work_dir}/{path}")
     pending = [entry for entry in entries if existing_sizes.get(entry.path) != entry.size]
     skipped = len(entries) - len(pending)
     if skipped:
@@ -116,6 +122,22 @@ def upload_mission(
     location = destination.describe(final_dir)
     log(f"Mission {mission_id} uploaded and marked READY at {location}")
     return UploadResult(mission_id, location, len(pending), skipped, pending_bytes)
+
+
+def _mission_exists_error(
+    mission: Mission, mission_id: str, destination: Destination, final_dir: str
+) -> MissionExistsError:
+    location = destination.describe(final_dir)
+    remote_sizes = destination.file_sizes(final_dir)
+    if all(remote_sizes.get(path) == local.stat().st_size for path, local in mission.files):
+        return MissionExistsError(
+            f"Mission {mission_id} is already uploaded at {location}.", same_files=True
+        )
+    return MissionExistsError(
+        f"A different mission with ID {mission_id} has already been uploaded to "
+        f"{location}. If this is a separate survey, rename its flight folders so they "
+        "end in a different mission name (for example DJI_..._LakeX_b) and try again."
+    )
 
 
 def _verify(

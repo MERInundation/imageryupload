@@ -18,7 +18,15 @@ class UploadError(ImageryUploadError):
 
 
 class MissionExistsError(UploadError):
-    """A complete mission with the same ID already exists at the destination."""
+    """A complete mission with the same ID already exists at the destination.
+
+    ``same_files`` is true when the existing mission holds the same files (same
+    paths and sizes), meaning this mission was simply uploaded before.
+    """
+
+    def __init__(self, message: str, same_files: bool = False):
+        super().__init__(message)
+        self.same_files = same_files
 
 
 class VerificationError(UploadError):
