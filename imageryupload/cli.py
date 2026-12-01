@@ -1,0 +1,340 @@
+"""Command-line interface for imageryupload."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import getpass
+import pathlib as pl
+import sys
+from collections.abc import Sequence
+from typing import Any
+
+from .config import Config, default_config_path, load_config, save_config
+from .destinations import Destination, LocalDestination, SFTPDestination
+from .discovery import Mission, find_flights, group_flights
+from .errors import ConfigError, ImageryUploadError, MetadataError
+from .metadata import (
+    FIELD_LABELS,
+    PURPOSES,
+    REQUIRED_FIELDS,
+    build_mission_metadata,
+    dump_metadata,
+    load_metadata_template,
+)
+from .upload import VERIFY_MODES, format_size, upload_mission
+
+# Command-line options that set mission.yaml fields.
+FIELD_OPTIONS = ("mission_name", "site", "project", "purpose", "operator", "recipe")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (ImageryUploadError, NotADirectoryError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopped. Run the same command again to resume.", file=sys.stderr)
+        return 130
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="imageryupload",
+        description="Package drone imagery missions and upload them to the cluster.",
+    )
+    parser.add_argument(
+        "--config", type=pl.Path, help=f"Settings file (default: {default_config_path()})"
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    scan = commands.add_parser("scan", help="Show the missions found in a folder")
+    scan.add_argument("source", type=pl.Path, help="Folder, SD card or flight folder")
+    _add_grouping_options(scan)
+    scan.set_defaults(func=_scan)
+
+    upload = commands.add_parser("upload", help="Package and upload missions")
+    upload.add_argument("source", type=pl.Path, help="Folder, SD card or flight folder")
+    _add_grouping_options(upload)
+    upload.add_argument(
+        "--mission",
+        action="append",
+        metavar="NAME_OR_ID",
+        help="Upload only this mission (by mission name or ID); repeat for several",
+    )
+    fields = upload.add_argument_group("mission details (asked for if not given)")
+    fields.add_argument("--mission-name", help="Descriptive name (default: DJI mission name)")
+    fields.add_argument("--site", help="Monitoring site, e.g. 'Lake X'")
+    fields.add_argument("--project", help="Project, e.g. 'Wetland monitoring 2026'")
+    fields.add_argument("--purpose", choices=PURPOSES)
+    fields.add_argument("--operator", help="Drone pilot (default: from settings)")
+    fields.add_argument("--recipe", help="Processing recipe, overriding the sensor default")
+    fields.add_argument(
+        "--add-to-mission",
+        metavar="MISSION_ID",
+        help="Add these flights to a mission that was uploaded earlier",
+    )
+    fields.add_argument(
+        "--metadata",
+        type=pl.Path,
+        metavar="YAML_FILE",
+        help="YAML file of field values, e.g. a team template; options override it",
+    )
+    upload.add_argument(
+        "--verify",
+        choices=VERIFY_MODES,
+        default="size",
+        help="How to check uploaded files (default: size; checksums are "
+        "always included in the manifest for the cluster to check)",
+    )
+    upload.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be uploaded, and the mission.yaml, without uploading",
+    )
+    upload.add_argument(
+        "--no-input", action="store_true", help="Never prompt; fail if details are missing"
+    )
+    upload.add_argument("--no-progress", action="store_true", help="Hide progress bars")
+    target = upload.add_mutually_exclusive_group()
+    target.add_argument("--remote-root", help="Override the cluster folder from settings")
+    target.add_argument(
+        "--to-folder",
+        type=pl.Path,
+        help="Upload to a local or mapped-drive folder instead of the cluster",
+    )
+    upload.set_defaults(func=_upload)
+
+    config = commands.add_parser(
+        "config", help="Show settings, or change them with the options below"
+    )
+    config.add_argument("--host", help="Cluster login host name")
+    config.add_argument("--port", type=int, help="SSH port (default 22)")
+    config.add_argument("--username", help="Cluster user name")
+    config.add_argument("--remote-root", help="Incoming folder on the cluster")
+    config.add_argument("--key-filename", help="SSH private key file, if not in ~/.ssh")
+    config.add_argument("--operator", help="Default drone operator name")
+    config.set_defaults(func=_config)
+    return parser
+
+
+def _add_grouping_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--max-gap-hours",
+        type=float,
+        default=12,
+        help="Flights with the same name further apart than this become separate "
+        "missions (default: 12)",
+    )
+
+
+# --- scan -----------------------------------------------------------------------
+
+
+def _scan(args: argparse.Namespace) -> int:
+    missions, unnamed = _discover(args)
+    _print_missions(args.source, missions, unnamed)
+    return 0
+
+
+def _discover(args: argparse.Namespace) -> tuple[list[Mission], list]:
+    flights = find_flights(args.source)
+    return group_flights(flights, max_gap=dt.timedelta(hours=args.max_gap_hours))
+
+
+def _print_missions(source: pl.Path, missions: list[Mission], unnamed: list) -> None:
+    if missions:
+        print(f"Found {len(missions)} mission(s) in {source}:")
+        for mission in missions:
+            print(
+                f"\n  {mission.mission_id}: {len(mission.flights)} flight(s), "
+                f"{mission.file_count} files, {format_size(mission.size)}"
+            )
+            for flight in mission.flights:
+                print(
+                    f"    {flight.folder_name}  {flight.start_time:%Y-%m-%d %H:%M}  "
+                    f"{len(flight.files)} files  {format_size(flight.size)}"
+                )
+    else:
+        print(f"No named missions found in {source}.")
+    if unnamed:
+        print(
+            f"\nSkipped {len(unnamed)} flight folder(s) with no mission name. Add a name "
+            "to the end of the folder name (e.g. DJI_202611201030_001_LakeX) to include them:"
+        )
+        for flight in unnamed:
+            print(f"    {flight.path}")
+
+
+# --- upload ---------------------------------------------------------------------
+
+
+def _upload(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    missions, unnamed = _discover(args)
+    missions = _select_missions(missions, args.mission)
+    _print_missions(args.source, missions, unnamed)
+    if not missions:
+        return 1
+    if args.add_to_mission and len(missions) > 1:
+        raise MetadataError(
+            "--add-to-mission can only be used with one mission; choose it with --mission."
+        )
+
+    base_fields: dict[str, Any] = {}
+    if config.operator:
+        base_fields["operator"] = config.operator
+    if args.metadata:
+        template = load_metadata_template(args.metadata)
+        base_fields.update({k: v for k, v in template.items() if v is not None})
+    for name in FIELD_OPTIONS:
+        if (value := getattr(args, name)) is not None:
+            base_fields[name] = value
+    if args.add_to_mission:
+        base_fields["add_to_mission"] = args.add_to_mission
+
+    interactive = sys.stdin.isatty() and not args.no_input
+    prepared = []
+    for mission in missions:
+        fields = _complete_fields(mission, base_fields, interactive)
+        mission_id = mission.mission_id
+        if args.add_to_mission:
+            mission_id = f"{args.add_to_mission}_add_{dt.datetime.now():%Y%m%d%H%M%S}"
+        prepared.append((mission, build_mission_metadata(mission, fields, mission_id=mission_id)))
+
+    if args.dry_run:
+        for mission, metadata in prepared:
+            print(f"\n--- mission.yaml for {metadata['upload']['mission_id']} ---")
+            print(dump_metadata(metadata), end="")
+        print("\nDry run: nothing was uploaded.")
+        return 0
+
+    with _open_destination(args, config) as destination:
+        for mission, metadata in prepared:
+            print()
+            upload_mission(
+                mission,
+                metadata,
+                destination,
+                verify=args.verify,
+                show_progress=not args.no_progress,
+            )
+    return 0
+
+
+def _select_missions(missions: list[Mission], selectors: list[str] | None) -> list[Mission]:
+    if not selectors:
+        return missions
+    unmatched = [
+        s for s in selectors if not any(s in (m.name, m.mission_id) for m in missions)
+    ]
+    if unmatched:
+        available = ", ".join(m.mission_id for m in missions) or "none"
+        raise MetadataError(
+            f"No mission matches {', '.join(unmatched)}. Available missions: {available}."
+        )
+    return [m for m in missions if m.name in selectors or m.mission_id in selectors]
+
+
+def _complete_fields(
+    mission: Mission, base_fields: dict[str, Any], interactive: bool
+) -> dict[str, Any]:
+    fields = {"mission_name": mission.name, **base_fields}
+    missing = [name for name in REQUIRED_FIELDS if not fields.get(name)]
+    if not missing:
+        return fields
+    if not interactive:
+        options = ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+        raise MetadataError(
+            f"Mission {mission.mission_id} is missing {options}. "
+            "Pass them as options or in a --metadata file."
+        )
+
+    print(f"\nDetails for mission {mission.mission_id}:")
+    for name in missing:
+        fields[name] = _prompt(
+            FIELD_LABELS[name], choices=PURPOSES if name == "purpose" else None
+        )
+    if "project" not in fields:
+        fields["project"] = _prompt(FIELD_LABELS["project"], required=False)
+    return fields
+
+
+def _prompt(label: str, *, choices: Sequence[str] | None = None, required: bool = True):
+    hint = f" ({' / '.join(choices)})" if choices else ""
+    hint += "" if required else " (optional, Enter to skip)"
+    while True:
+        value = input(f"  {label}{hint}: ").strip()
+        if not value:
+            if not required:
+                return None
+            print("    A value is required.")
+        elif choices and value not in choices:
+            print(f"    Choose one of: {', '.join(choices)}")
+        else:
+            return value
+
+
+def _open_destination(args: argparse.Namespace, config: Config) -> Destination:
+    if args.to_folder:
+        return LocalDestination(args.to_folder)
+    if not config.host:
+        raise ConfigError(
+            "No cluster host is set. Run: imageryupload config --host HOST --username USER"
+        )
+    import paramiko
+
+    options = dict(
+        host=config.host,
+        root=args.remote_root or config.remote_root,
+        username=config.username or getpass.getuser(),
+        port=config.port,
+        key_filename=config.key_filename,
+    )
+    print(f"\nConnecting to {options['username']}@{config.host}")
+    try:
+        try:
+            return SFTPDestination(**options)
+        except paramiko.AuthenticationException:
+            if not sys.stdin.isatty() or args.no_input:
+                raise
+            password = getpass.getpass(f"Password for {options['username']}@{config.host}: ")
+            return SFTPDestination(**options, password=password)
+    except paramiko.AuthenticationException:
+        raise ConfigError(f"Could not log in to {config.host} as {options['username']}.") from None
+    except paramiko.SSHException as error:
+        if "known_hosts" in str(error) or "not found in" in str(error):
+            raise ConfigError(
+                f"{config.host} is not a known host. Connect once with "
+                f"'ssh {options['username']}@{config.host}' to check and accept its key, "
+                "then try again."
+            ) from None
+        raise ConfigError(f"Could not connect to {config.host}: {error}") from None
+    except OSError as error:
+        raise ConfigError(f"Could not connect to {config.host}: {error}") from None
+
+
+# --- config ---------------------------------------------------------------------
+
+
+def _config(args: argparse.Namespace) -> int:
+    path = args.config or default_config_path()
+    config = load_config(path)
+    changes = {
+        name: getattr(args, name)
+        for name in ("host", "port", "username", "remote_root", "key_filename", "operator")
+        if getattr(args, name) is not None
+    }
+    if changes:
+        for name, value in changes.items():
+            setattr(config, name, value)
+        save_config(config, path)
+        print(f"Saved settings to {path}")
+    else:
+        print(f"Settings file: {path}{'' if path.exists() else ' (not created yet)'}")
+    for name, value in vars(config).items():
+        print(f"  {name} = {value if value is not None else '(not set)'}")
+    return 0
