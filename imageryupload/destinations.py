@@ -180,9 +180,16 @@ class SFTPDestination(Destination):
             look_for_keys=True,
         )
         self._sftp = self._client.open_sftp()
-        if not self.exists(""):
+        try:
+            is_folder = stat.S_ISDIR(self._sftp.stat(self.root).st_mode or 0)
+        except FileNotFoundError:
             self.close()
-            raise UploadError(f"Destination folder does not exist on {host}: {self.root}")
+            raise UploadError(
+                f"Destination folder does not exist on {host}: {self.root}"
+            ) from None
+        if not is_folder:
+            self.close()
+            raise UploadError(f"Destination on {host} is not a folder: {self.root}")
 
     def _full(self, path: str) -> str:
         return posixpath.join(self.root, path) if path else self.root

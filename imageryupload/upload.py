@@ -38,6 +38,7 @@ from .manifest import (
     build_manifest,
     flight_fingerprints,
     format_manifest,
+    mission_uid,
 )
 from .metadata import METADATA_FILE_NAME, UPLOAD_SECTION, dump_metadata
 
@@ -99,9 +100,10 @@ def upload_mission(
     with _progress_bar(mission.size, "Checksumming", show_progress) as bar:
         entries = build_manifest(mission, progress=bar.update)
     fingerprints = flight_fingerprints(mission, entries)
+    # The catalogue check sends the mission UID, so it is added first.
+    metadata = _with_checksum_ids(metadata, entries, fingerprints)
     if check_catalogue:
         _check_catalogue(destination, mission, metadata, fingerprints, log)
-    metadata = _with_fingerprints(metadata, fingerprints)
 
     destination.makedirs(work_dir)
     existing_sizes = destination.file_sizes(work_dir)
@@ -209,11 +211,13 @@ def _check_catalogue(
     raise AlreadyCataloguedError(f"{summary}:\n  {details}", known, new_folders)
 
 
-def _with_fingerprints(
-    metadata: Mapping[str, Any], fingerprints: dict[str, str]
+def _with_checksum_ids(
+    metadata: Mapping[str, Any], entries: list[ManifestEntry], fingerprints: dict[str, str]
 ) -> dict[str, Any]:
-    """Copy of ``metadata`` with each flight's fingerprint added."""
+    """Copy of ``metadata`` with the identifiers that need the files' checksums:
+    the mission UID and each flight's fingerprint."""
     upload = dict(metadata[UPLOAD_SECTION])
+    upload["mission_uid"] = mission_uid(entries)
     upload["flights"] = [
         {**flight, "fingerprint": fingerprints.get(flight["folder"])}
         for flight in upload.get("flights", [])

@@ -63,6 +63,12 @@ added to your `~/.ssh/known_hosts`. `imageryupload` refuses unknown hosts. If
 you use SSH keys or an SSH agent, they are used automatically. Otherwise you
 are asked for your password.
 
+Check that you can log in and that the upload folder (`remote_root`) exists:
+
+```console
+imageryupload check
+```
+
 ### Checking for earlier uploads
 
 Once the cluster provides a catalogue check command, set it so that missions
@@ -216,8 +222,9 @@ missing is asked for. Any other fields in a `--metadata` file are written as
 they are.
 
 An `upload` section is added automatically. It records the mission ID, a
-`mission_uid` (a random UUID that permanently identifies the mission in the
-catalogue), who uploaded it (their login name on the uploading computer), when
+`mission_uid` (a UUID worked out from the contents of the mission's files, so
+the same images always get the same `mission_uid` and different images a
+different one; see [docs/catalogue-check.md](docs/catalogue-check.md)), who uploaded it (their login name on the uploading computer), when
 it was packaged, the tool version, the time zone, the first and last flight
 start times, file counts and sizes, and for each flight its folder name,
 number, start time, latitude and longitude, file count, size and fingerprint.
@@ -268,26 +275,30 @@ environment variable to use a different file.
 ## Python API
 
 ```python
-from imageryupload import (
-    LocalDestination, build_mission_metadata, find_flights, group_flights, upload_mission,
-)
+from imageryupload import LocalDestination, find_flights, group_flights
 
 missions, unnamed = group_flights(find_flights(r"E:\DCIM"))
 mission = missions[0]
-metadata = build_mission_metadata(
-    mission,
+metadata = mission.build_metadata(
     {"mission_name": "Lake X survey", "site": "Lake X",
      "purpose": "inundation", "operator": "J. Smith"},
 )
-upload_mission(mission, metadata, LocalDestination(r"D:\incoming"))
+print(mission.uid)  # checksums the files; the upload reuses the checksums
+mission.upload(metadata, LocalDestination(r"D:\incoming"))
 ```
 
 Use `SFTPDestination(host, root, username=...)` to upload to the cluster.
+`mission.uid` and `mission.fingerprints` identify the mission and each flight
+by their files' contents. The methods are shortcuts to the functions
+`build_mission_metadata` and `upload_mission`, which can be used directly.
 
 [examples/copy_mission_to_local_folder.ipynb](examples/copy_mission_to_local_folder.ipynb)
 walks through these steps and copies a mission to a local folder, so you can
 see exactly what the cluster would receive. It can create small demo flight
 folders if you have no drone data to hand.
+[examples/minimal_upload.ipynb](examples/minimal_upload.ipynb) shows the least
+code needed to upload every mission in a folder to the cluster, with the Python
+API and with the `imageryupload` command.
 
 ## Development
 

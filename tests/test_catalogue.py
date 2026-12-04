@@ -90,6 +90,34 @@ def test_checksums_are_only_computed_once(prepared, monkeypatch):
     assert calls == []
 
 
+def test_changed_file_is_checksummed_again(prepared):
+    mission, _ = prepared
+    first = mission.checksum()
+    path = first[0].source
+    path.write_bytes(b"edited image, longer than before")
+    second = mission.checksum()
+    assert second[0].sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert second[0].size == path.stat().st_size
+    assert second[1:] == first[1:]
+
+
+def test_mission_methods_match_functions(prepared, incoming, fields):
+    mission, _ = prepared
+    entries = build_manifest(mission)
+    assert mission.checksum() == entries
+    assert mission.uid == manifest.mission_uid(entries)
+    assert mission.fingerprints == flight_fingerprints(mission, entries)
+
+    metadata = mission.build_metadata({**fields, "mission_name": "Lake X"},
+                                      timezone="Australia/Sydney")
+    assert metadata["upload"]["timezone"] == "Australia/Sydney"
+    assert metadata["upload"]["mission_uid"] is None
+    result = mission.upload(metadata, LocalDestination(incoming), show_progress=False,
+                            log=lambda _: None)
+    written = yaml.safe_load((incoming / result.mission_id / "mission.yaml").read_text())
+    assert written["upload"]["mission_uid"] == mission.uid
+
+
 def test_mission_yaml_has_uid_and_fingerprints(prepared, incoming):
     mission, metadata = prepared
     upload(prepared, LocalDestination(incoming))
@@ -99,10 +127,39 @@ def test_mission_yaml_has_uid_and_fingerprints(prepared, incoming):
     assert {f["folder"]: f["fingerprint"] for f in written["upload"]["flights"]} == expected
 
 
-def test_every_mission_gets_a_new_uid(prepared, fields):
-    mission, metadata = prepared
-    again = build_mission_metadata(mission, {**fields, "mission_name": "Lake X"})
-    assert again["upload"]["mission_uid"] != metadata["upload"]["mission_uid"]
+def uploaded_uid(source, destination_root, fields):
+    """Package and upload the mission in ``source``; return its written mission_uid."""
+    (mission,), _ = group_flights(find_flights(source))
+    metadata = build_mission_metadata(mission, {**fields, "mission_name": "Lake X"})
+    destination_root.mkdir()
+    upload((mission, metadata), LocalDestination(destination_root))
+    written = destination_root / metadata["upload"]["mission_id"] / "mission.yaml"
+    return yaml.safe_load(written.read_text())["upload"]["mission_uid"]
+
+
+def test_mission_uid_depends_only_on_file_contents(tmp_path, fields):
+    from conftest import make_flight
+
+    # Same images, under different file and folder names: same UID.
+    make_flight(tmp_path / "a", "DJI_202611201030_001_LakeX", {"x.JPG": b"1", "y.JPG": b"2"})
+    make_flight(tmp_path / "b", "DJI_202611201030_001_Other", {"p.JPG": b"2", "q.JPG": b"1"})
+    # One image different: different UID.
+    make_flight(tmp_path / "c", "DJI_202611201030_001_LakeX", {"x.JPG": b"1", "y.JPG": b"3"})
+    uid_a = uploaded_uid(tmp_path / "a", tmp_path / "out_a", fields)
+    uid_a_again = uploaded_uid(tmp_path / "a", tmp_path / "out_a_again", fields)
+    uid_b = uploaded_uid(tmp_path / "b", tmp_path / "out_b", fields)
+    uid_c = uploaded_uid(tmp_path / "c", tmp_path / "out_c", fields)
+    assert uid_a == uid_a_again == uid_b
+    assert uid_c != uid_a
+
+
+def test_mission_uid_definition(prepared):
+    mission, _ = prepared
+    entries = build_manifest(mission)
+    fingerprint = flight_fingerprint(entry.sha256 for entry in entries)
+    expected = uuid.uuid5(uuid.UUID("1167ee14-50dc-4354-b97c-c8af9f3efc8b"), fingerprint)
+    assert manifest.mission_uid(entries) == str(expected)
+    assert expected.version == 5
 
 
 # --- outcomes of the check -------------------------------------------------------
@@ -115,7 +172,9 @@ def test_new_flights_are_uploaded_and_request_is_complete(prepared, incoming):
     assert (incoming / "2026-11-20_LakeX" / "READY").exists()
     (request,) = destination.requests
     assert request["version"] == 1
-    assert request["mission_uid"] == metadata["upload"]["mission_uid"]
+    written = yaml.safe_load((incoming / "2026-11-20_LakeX" / "mission.yaml").read_text())
+    assert request["mission_uid"] == written["upload"]["mission_uid"]
+    assert request["mission_uid"] == manifest.mission_uid(build_manifest(mission))
     assert [f["folder"] for f in request["flights"]] == [FLIGHT_1, FLIGHT_2]
 
 

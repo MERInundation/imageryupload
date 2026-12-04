@@ -9,11 +9,14 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import pathlib as pl
+import uuid
 from collections.abc import Callable, Iterable
 
 from .discovery import Mission
 
 MANIFEST_FILE_NAME = "manifest.sha256"
+# Fixed namespace for mission UIDs. Never change it: every mission's UID would change.
+MISSION_UID_NAMESPACE = uuid.UUID("1167ee14-50dc-4354-b97c-c8af9f3efc8b")
 _CHUNK_SIZE = 4 * 1024 * 1024
 
 
@@ -43,17 +46,22 @@ def build_manifest(
     """Checksum every file in the mission. ``progress`` receives bytes read.
 
     Checksums are cached on each flight, so building a manifest again for a
-    mission made from the same flights does not re-read the files.
+    mission made from the same flights only re-reads files whose size or
+    modification time has changed.
     """
     entries = []
     for flight in mission.flights:
         for local_path in flight.files:
-            size = local_path.stat().st_size
-            checksum = flight.checksums.get(local_path)
-            if checksum is None:
-                checksum = flight.checksums[local_path] = sha256_file(local_path, progress)
-            elif progress is not None:
-                progress(size)
+            stat = local_path.stat()
+            size = stat.st_size
+            cached = flight.checksums.get(local_path)
+            if cached is not None and cached[:2] == (size, stat.st_mtime_ns):
+                checksum = cached[2]
+                if progress is not None:
+                    progress(size)
+            else:
+                checksum = sha256_file(local_path, progress)
+                flight.checksums[local_path] = (size, stat.st_mtime_ns, checksum)
             entries.append(
                 ManifestEntry(
                     path=f"{flight.folder_name}/{local_path.relative_to(flight.path).as_posix()}",
@@ -76,6 +84,25 @@ def flight_fingerprint(checksums: Iterable[str]) -> str:
     """
     text = "".join(f"{checksum.lower()}\n" for checksum in sorted(c.lower() for c in checksums))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def mission_fingerprint(entries: Iterable[ManifestEntry]) -> str:
+    """Identify a mission by its contents: the fingerprint of all its files together.
+
+    Like :func:`flight_fingerprint`, it depends only on the files' contents, so
+    the same images give the same fingerprint however they are named or grouped.
+    """
+    return flight_fingerprint(entry.sha256 for entry in entries)
+
+
+def mission_uid(entries: Iterable[ManifestEntry]) -> str:
+    """The mission's UUID, derived from its contents: the same files always give
+    the same UUID, and different files a different one.
+
+    It is a version 5 (name-based) UUID of :func:`mission_fingerprint` in
+    :data:`MISSION_UID_NAMESPACE`; see ``docs/catalogue-check.md``.
+    """
+    return str(uuid.uuid5(MISSION_UID_NAMESPACE, mission_fingerprint(entries)))
 
 
 def flight_fingerprints(mission: Mission, entries: list[ManifestEntry]) -> dict[str, str]:

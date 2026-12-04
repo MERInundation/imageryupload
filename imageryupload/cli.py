@@ -147,6 +147,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "(see docs/catalogue-check.md); use '' to turn the check off",
     )
     config.set_defaults(func=_config)
+
+    check = commands.add_parser(
+        "check", help="Check that you can log in to the cluster and the upload folder exists"
+    )
+    check.add_argument("--remote-root", help="Check this cluster folder instead of the setting")
+    check.add_argument(
+        "--no-input", action="store_true", help="Never ask for a password; fail instead"
+    )
+    check.set_defaults(func=_check, to_folder=None)
     return parser
 
 
@@ -258,7 +267,10 @@ def _upload(args: argparse.Namespace) -> int:
         for mission, metadata in prepared:
             print(f"\n--- mission.yaml for {metadata['upload']['mission_id']} ---")
             print(dump_metadata(metadata), end="")
-        print("\nDry run: nothing was uploaded.")
+        print(
+            "\nDry run: nothing was uploaded. mission_uid and the flight fingerprints "
+            "are filled in during the upload, once the files have been checksummed."
+        )
         return 0
 
     import paramiko
@@ -438,13 +450,20 @@ def _open_destination(args: argparse.Namespace, config: Config) -> Destination:
     try:
         try:
             return SFTPDestination(**options)
-        except paramiko.AuthenticationException:
-            if not sys.stdin.isatty() or args.no_input:
+        except paramiko.SSHException as error:
+            if not _needs_password(error):
                 raise
+            if not sys.stdin.isatty() or args.no_input:
+                raise paramiko.AuthenticationException() from None
             password = getpass.getpass(f"Password for {options['username']}@{config.host}: ")
             return SFTPDestination(**options, password=password)
     except paramiko.AuthenticationException:
-        raise ConfigError(f"Could not log in to {config.host} as {options['username']}.") from None
+        raise ConfigError(
+            f"Could not log in to {config.host} as {options['username']}. Set up an SSH "
+            "key, or run without --no-input to be asked for your password."
+            if args.no_input or not sys.stdin.isatty()
+            else f"Could not log in to {config.host} as {options['username']}."
+        ) from None
     except paramiko.SSHException as error:
         if "known_hosts" in str(error) or "not found in" in str(error):
             raise ConfigError(
@@ -455,6 +474,19 @@ def _open_destination(args: argparse.Namespace, config: Config) -> Destination:
         raise ConfigError(f"Could not connect to {config.host}: {error}") from None
     except OSError as error:
         raise ConfigError(f"Could not connect to {config.host}: {error}") from None
+
+
+def _needs_password(error: Exception) -> bool:
+    """Whether a failed login might work with a password.
+
+    paramiko raises AuthenticationException when keys were tried and refused, but
+    a plain SSHException when it found no keys or agent to try at all.
+    """
+    import paramiko
+
+    return isinstance(error, paramiko.AuthenticationException) or (
+        "No authentication methods available" in str(error)
+    )
 
 
 # --- config ---------------------------------------------------------------------
@@ -481,4 +513,18 @@ def _config(args: argparse.Namespace) -> int:
         print(f"Settings file: {path}{'' if path.exists() else ' (not created yet)'}")
     for name, value in vars(config).items():
         print(f"  {name} = {value if value is not None else '(not set)'}")
+    return 0
+
+
+# --- check ----------------------------------------------------------------------
+
+
+def _check(args: argparse.Namespace) -> int:
+    """Log in to the cluster and confirm the upload folder exists.
+
+    Failures are raised as ConfigError or UploadError, which main() reports.
+    """
+    config = load_config(args.config)
+    with _open_destination(args, config) as destination:
+        print(f"Logged in. Upload folder found: {destination.describe()}")
     return 0

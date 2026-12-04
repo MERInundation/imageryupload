@@ -65,6 +65,40 @@ recompute it from the received files and reject the mission if they differ.
 Flight folders with no files are not sent, because every empty folder has the
 same fingerprint.
 
+## Mission UID
+
+Each mission's `upload.mission_uid` is also worked out from its contents, so
+the same images always get the same UID, whatever their file, folder or
+mission names, and any change to the images gives a different one.
+
+It deliberately does not depend on anything else in `mission.yaml`. A
+mission's processing settings may be changed after it is uploaded (for
+example, to make a DEM as well as an orthomosaic), but it is still the same
+set of images, so it keeps the same UID. Such changes should be made in the
+catalogue, against the `mission_uid`, rather than by uploading the mission
+again.
+
+The UID is computed as follows:
+
+1. Compute the **mission fingerprint** exactly like a flight fingerprint, but
+   from the checksums of every file in the mission (all its flights together).
+2. The UID is the version 5 UUID of that fingerprint (as lower-case hex text)
+   in the namespace `1167ee14-50dc-4354-b97c-c8af9f3efc8b`.
+
+In Python:
+
+```python
+import uuid
+
+NAMESPACE = uuid.UUID("1167ee14-50dc-4354-b97c-c8af9f3efc8b")
+mission_uid = str(uuid.uuid5(NAMESPACE, flight_fingerprint(all_mission_checksums)))
+```
+
+Because of this, uploading the same files again, for example after the
+mission was rejected and its details corrected, gives the same `mission_uid`.
+The catalogue should not reject a mission just because a rejected mission had
+the same `mission_uid`.
+
 ## Request
 
 ```json
@@ -79,7 +113,7 @@ same fingerprint.
 ```
 
 - `version`: protocol version, currently `1`.
-- `mission_uid`: the new mission's UUID, as written in its `mission.yaml`.
+- `mission_uid`: the new mission's UUID (see above), as written in its `mission.yaml`.
   The upload manager does not currently use it in its decision; it is sent so
   that the command can log or match it if useful.
 - `flights`: the flight folders the user is about to upload.

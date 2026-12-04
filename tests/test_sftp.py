@@ -8,6 +8,8 @@ import shutil
 import paramiko
 import pytest
 
+from imageryupload.cli import main
+from imageryupload.config import Config, save_config
 from imageryupload.destinations import SFTPDestination
 from imageryupload.discovery import find_flights, group_flights
 from imageryupload.errors import UploadError
@@ -149,3 +151,93 @@ def test_sftp_verify_reports_when_check_cannot_run(tmp_path):
     destination = make_destination(tmp_path, client)
     with pytest.raises(UploadError, match="command not found"):
         destination.verify_checksums("x", "manifest.sha256")
+
+
+# --- check command ----------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_ssh(tmp_path, monkeypatch):
+    """Replace paramiko.SSHClient with one that serves tmp_path/remote over fake SFTP.
+
+    Set ``state["reject"]`` to make logins fail unless a password is given.
+    """
+    remote = tmp_path / "remote"
+    (remote / "incoming").mkdir(parents=True)
+    state = {"reject": False, "logins": []}
+
+    class FakeSSHClient(FakeClient):
+        def load_system_host_keys(self):
+            pass
+
+        def set_missing_host_key_policy(self, policy):
+            pass
+
+        def connect(self, host, password=None, **kwargs):
+            state["logins"].append((host, kwargs.get("username"), password))
+            if state["reject"] == "no keys" and password is None:
+                # What paramiko raises when it finds no key or agent to try.
+                raise paramiko.SSHException("No authentication methods available")
+            if state["reject"] and password is None:
+                raise paramiko.AuthenticationException("no key accepted")
+
+        def open_sftp(self):
+            return FakeSFTP(remote)
+
+    monkeypatch.setattr(paramiko, "SSHClient", FakeSSHClient)
+    monkeypatch.setenv("IMAGERYUPLOAD_CONFIG", str(tmp_path / "config.toml"))
+    save_config(Config(host="cluster", username="jsmith", remote_root="/incoming"))
+    return state
+
+
+def test_check_succeeds(fake_ssh, capsys):
+    assert main(["check"]) == 0
+    assert "Upload folder found: cluster:/incoming" in capsys.readouterr().out
+    assert fake_ssh["logins"] == [("cluster", "jsmith", None)]
+
+
+def test_check_missing_remote_root(fake_ssh, capsys):
+    assert main(["check", "--remote-root", "/missing"]) == 1
+    assert "does not exist on cluster: /missing" in capsys.readouterr().err
+
+
+def test_check_remote_root_is_a_file(fake_ssh, tmp_path, capsys):
+    (tmp_path / "remote" / "afile").write_text("x")
+    assert main(["check", "--remote-root", "/afile"]) == 1
+    assert "is not a folder: /afile" in capsys.readouterr().err
+
+
+def test_check_login_fails_without_input(fake_ssh, capsys):
+    fake_ssh["reject"] = True
+    assert main(["check", "--no-input"]) == 1
+    assert "Could not log in to cluster as jsmith" in capsys.readouterr().err
+
+
+def test_check_asks_for_password(fake_ssh, monkeypatch, capsys):
+    fake_ssh["reject"] = True
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "secret")
+    assert main(["check"]) == 0
+    assert fake_ssh["logins"][-1] == ("cluster", "jsmith", "secret")
+
+
+def test_check_asks_for_password_when_no_keys_found(fake_ssh, monkeypatch, capsys):
+    fake_ssh["reject"] = "no keys"
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "secret")
+    assert main(["check"]) == 0
+    assert fake_ssh["logins"][-1] == ("cluster", "jsmith", "secret")
+
+
+def test_check_no_keys_without_input_explains(fake_ssh, capsys):
+    fake_ssh["reject"] = "no keys"
+    assert main(["check", "--no-input"]) == 1
+    error = capsys.readouterr().err
+    assert "Could not log in to cluster as jsmith" in error
+    assert "SSH key" in error
+
+
+def test_check_without_host(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("IMAGERYUPLOAD_CONFIG", str(tmp_path / "config.toml"))
+    assert main(["check"]) == 1
+    assert "No cluster host is set" in capsys.readouterr().err

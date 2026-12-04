@@ -16,7 +16,13 @@ import functools
 import os
 import pathlib as pl
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .destinations import Destination
+    from .manifest import ManifestEntry
+    from .upload import UploadResult
 
 FLIGHT_FOLDER_PATTERN = re.compile(
     r"^DJI_(?P<timestamp>\d{14}|\d{12})_(?P<number>\d+)(?:_(?P<name>.+))?$"
@@ -39,9 +45,10 @@ class Flight:
     start_time: dt.datetime
     number: int
     mission_name: str | None
-    # SHA-256 of each file, filled in by manifest.build_manifest so that files are
-    # only read once even if the flight is packaged again in the same run.
-    checksums: dict[pl.Path, str] = dataclasses.field(
+    # ``{file: (size, modification time in ns, SHA-256)}``, filled in by
+    # manifest.build_manifest so that files are only read once. A file whose size
+    # or modification time has changed since is checksummed again.
+    checksums: dict[pl.Path, tuple[int, int, str]] = dataclasses.field(
         default_factory=dict, init=False, repr=False
     )
 
@@ -132,6 +139,60 @@ class Mission:
     @property
     def size(self) -> int:
         return sum(flight.size for flight in self.flights)
+
+    # The methods below are shortcuts to the functions in the manifest, metadata
+    # and upload modules, which are imported here to avoid circular imports.
+
+    def checksum(
+        self, progress: Callable[[int], object] | None = None
+    ) -> list[ManifestEntry]:
+        """Checksum every file and return the manifest entries.
+
+        Checksums are kept on the flights, so calling this again only re-reads
+        files whose size or modification time has changed. ``progress`` receives
+        the number of bytes read (or skipped, for files already checksummed).
+        """
+        from .manifest import build_manifest
+
+        return build_manifest(self, progress)
+
+    @property
+    def uid(self) -> str:
+        """The mission's UUID, derived from its files' contents: the same images
+        always give the same UID. Checksums the files first if needed."""
+        from .manifest import mission_uid
+
+        return mission_uid(self.checksum())
+
+    @property
+    def fingerprints(self) -> dict[str, str]:
+        """``{flight folder name: fingerprint}``, identifying each flight by its
+        files' contents. Checksums the files first if needed."""
+        from .manifest import flight_fingerprints
+
+        return flight_fingerprints(self, self.checksum())
+
+    def build_metadata(
+        self,
+        fields: Mapping[str, Any],
+        *,
+        mission_id: str | None = None,
+        timezone: str | None = None,
+    ) -> dict[str, Any]:
+        """The contents of ``mission.yaml``; see
+        :func:`imageryupload.metadata.build_mission_metadata`."""
+        from .metadata import build_mission_metadata
+
+        return build_mission_metadata(self, fields, mission_id=mission_id, timezone=timezone)
+
+    def upload(
+        self, metadata: Mapping[str, Any], destination: Destination, **options: Any
+    ) -> UploadResult:
+        """Upload the mission and mark it READY; see
+        :func:`imageryupload.upload.upload_mission` for ``options``."""
+        from .upload import upload_mission
+
+        return upload_mission(self, metadata, destination, **options)
 
 
 def find_flights(source: pl.Path | str) -> list[Flight]:
