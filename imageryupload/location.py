@@ -32,11 +32,16 @@ _LONGITUDE = re.compile(
 )
 
 
-def read_image_location(path: pl.Path | str) -> tuple[float, float] | None:
-    """``(latitude, longitude)`` from a DJI image's metadata, or None."""
+def read_image_location(
+    path: pl.Path | str, read_size: int = _READ_SIZE
+) -> tuple[float, float] | None:
+    """``(latitude, longitude)`` from a DJI image's metadata, or None.
+
+    Only the first ``read_size`` bytes are searched.
+    """
     try:
         with open(path, "rb") as file:
-            data = file.read(_READ_SIZE)
+            data = file.read(read_size)
     except OSError:
         return None
     latitude, longitude = _LATITUDE.search(data), _LONGITUDE.search(data)

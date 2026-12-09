@@ -63,6 +63,12 @@ def load_config(path: pl.Path | str | None = None) -> Config:
 
 
 def save_config(config: Config, path: pl.Path | str | None = None) -> pl.Path:
+    """Save the given configuration to the specified path.
+
+    If no path is provided, the default configuration path is used.
+
+    Returns the path to which the configuration was saved.
+    """
     path = pl.Path(path) if path is not None else default_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = []

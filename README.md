@@ -118,6 +118,27 @@ Useful options:
 
 Purposes are `inundation`, `waterbirds`, `vegetation` and `general`.
 
+### Graphical interface
+
+To work in a web browser instead, start the graphical interface:
+
+```console
+imageryupload gui E:\DCIM
+```
+
+The page lists the missions found and shows them on a map of satellite imagery
+or streets, using the GPS positions in the images ("Show flight paths" reads
+more images to draw each flight's path). The map needs internet access to Esri
+(`server.arcgisonline.com`) for satellite imagery and to OpenStreetMap
+(`tile.openstreetmap.org`) for streets. Enter details shared by every mission, then add or override
+details per mission. The status column shows which missions still need details,
+and "Preview mission.yaml" shows the file that will be uploaded. Upload to the
+cluster, using the settings from `imageryupload config`, or to a folder.
+
+Details are kept while the page is open. Use "Save details" to keep them in a
+file you can load again later. A team template made for `--metadata` can be
+loaded too.
+
 ### Flights without a mission name
 
 Manually flown flights produce folders without a mission name, such as

@@ -68,6 +68,7 @@ def upload_mission(
     show_progress: bool = True,
     check_catalogue: bool = True,
     log: Callable[[str], object] = print,
+    on_progress: Callable[[str, int, int], object] | None = None,
 ) -> UploadResult:
     """Upload one mission to ``destination`` and mark it READY.
 
@@ -79,6 +80,10 @@ def upload_mission(
     :class:`AlreadyCataloguedError` before uploading anything if any of the
     mission's flights are already in it. If the catalogue cannot be reached, a
     warning is logged and the upload goes ahead.
+
+    ``on_progress``, if given, is called as ``on_progress(stage, done, total)``
+    while checksumming (stage ``"Checksumming"``) and uploading (``"Uploading"``),
+    with ``done`` and ``total`` in bytes. It is independent of ``show_progress``.
     """
     if verify not in VERIFY_MODES:
         raise ValueError(f"verify must be one of {VERIFY_MODES}; got {verify!r}")
@@ -97,7 +102,7 @@ def upload_mission(
         f"Checksumming {mission.file_count} files ({format_size(mission.size)}) "
         f"for {mission_id}"
     )
-    with _progress_bar(mission.size, "Checksumming", show_progress) as bar:
+    with _progress_bar(mission.size, "Checksumming", show_progress, on_progress) as bar:
         entries = build_manifest(mission, progress=bar.update)
     fingerprints = flight_fingerprints(mission, entries)
     # The catalogue check sends the mission UID, so it is added first.
@@ -126,7 +131,7 @@ def upload_mission(
     log(f"Uploading {len(pending)} files ({format_size(pending_bytes)}) to "
         f"{destination.describe(work_dir)}")
     created_dirs = {work_dir}
-    with _progress_bar(pending_bytes, "Uploading", show_progress) as bar:
+    with _progress_bar(pending_bytes, "Uploading", show_progress, on_progress) as bar:
         for entry in pending:
             remote_path = f"{work_dir}/{entry.path}"
             parent = posixpath.dirname(remote_path)
@@ -270,8 +275,13 @@ def _verify(
         )
 
 
-def _progress_bar(total: int, description: str, enabled: bool) -> tqdm.tqdm:
-    return tqdm.tqdm(
+def _progress_bar(
+    total: int,
+    description: str,
+    enabled: bool,
+    on_progress: Callable[[str, int, int], object] | None = None,
+) -> tqdm.tqdm:
+    bar = tqdm.tqdm(
         total=total,
         desc=description,
         unit="B",
@@ -279,6 +289,19 @@ def _progress_bar(total: int, description: str, enabled: bool) -> tqdm.tqdm:
         unit_divisor=1024,
         disable=not enabled,
     )
+    if on_progress is not None:
+        done = 0
+        update = bar.update
+
+        def update_and_report(n: int = 1) -> None:
+            nonlocal done
+            done += n
+            update(n)
+            on_progress(description, done, total)
+
+        bar.update = update_and_report
+        on_progress(description, 0, total)
+    return bar
 
 
 def format_size(size_bytes: int) -> str:

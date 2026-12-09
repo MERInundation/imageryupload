@@ -16,6 +16,8 @@ dependencies = [
     # Python on Windows).
     "tzfpy>=1.0",
     "tzdata",
+    # The graphical interface (imageryupload gui).
+    "streamlit>=1.68",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +31,10 @@ version = { attr = "imageryupload.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["imageryupload*"]
+
+[tool.setuptools.package-data]
+# Leaflet, for the map in the graphical interface.
+"imageryupload.gui" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

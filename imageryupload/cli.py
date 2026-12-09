@@ -156,6 +156,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-input", action="store_true", help="Never ask for a password; fail instead"
     )
     check.set_defaults(func=_check, to_folder=None)
+
+    gui = commands.add_parser(
+        "gui", help="Open the graphical interface in your web browser"
+    )
+    gui.add_argument("source", nargs="?", type=pl.Path, help="Folder to scan on opening")
+    gui.set_defaults(func=_gui)
     return parser
 
 
@@ -528,3 +534,24 @@ def _check(args: argparse.Namespace) -> int:
     with _open_destination(args, config) as destination:
         print(f"Logged in. Upload folder found: {destination.describe()}")
     return 0
+
+
+# --- gui ------------------------------------------------------------------------
+
+
+def _gui(args: argparse.Namespace) -> int:
+    import subprocess
+
+    app = pl.Path(__file__).parent / "gui" / "app.py"
+    command = [
+        sys.executable, "-m", "streamlit", "run", str(app),
+        # Hide Streamlit's deploy button and don't send it usage statistics.
+        "--client.toolbarMode", "minimal",
+        "--browser.gatherUsageStats", "false",
+        "--",
+    ]
+    if args.config:
+        command += ["--config", str(args.config)]
+    if args.source:
+        command += ["--source", str(args.source)]
+    return subprocess.call(command)
