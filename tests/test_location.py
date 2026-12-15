@@ -1,12 +1,14 @@
 """Finding each flight's location, and so its time zone, from the images."""
 
+import datetime as dt
+
 import pytest
 
 from conftest import make_flight
 from imageryupload.cli import main
 from imageryupload.discovery import find_flights, group_flights
 from imageryupload.errors import MetadataError
-from imageryupload.location import find_location, read_image_location
+from imageryupload.location import ImageInfo, find_location, read_image_info, read_image_location
 from imageryupload.metadata import build_mission_metadata
 
 FIELDS = {"mission_name": "Test", "site": "S", "purpose": "general", "operator": "O"}
@@ -154,3 +156,50 @@ def test_cli_rejects_unknown_timezone(tmp_path, capsys):
     mission_at(tmp_path, ["DJI_202611201030_001_X"])
     assert dry_run(tmp_path, "--timezone", "Nowhere") == 1
     assert "Unknown time zone" in capsys.readouterr().err
+
+
+# --- reading image metadata --------------------------------------------------------
+
+
+def dji_image_with_metadata(*, element: bool = False) -> bytes:
+    """A fake DJI JPG with EXIF and XMP metadata, laid out as the drone writes it."""
+    exif = b"Exif\0\0MM\0*" + b"\0" * 200 + b"2026:11:20 10:31:05\x00" + b"\0" * 300
+    values = {
+        "GpsLatitude": "-29.261379141", "GpsLongitude": "+149.385169132",
+        "AbsoluteAltitude": "+305.112", "RelativeAltitude": "+80.100",
+        "GimbalPitchDegree": "-90.00", "GimbalYawDegree": "+97.60", "RtkFlag": "50",
+    }
+    if element:
+        xmp = "".join(f"<drone-dji:{k}>{v}</drone-dji:{k}>" for k, v in values.items())
+        xmp += "<tiff:Model>M3E</tiff:Model>"
+    else:
+        xmp = " ".join(f'drone-dji:{k}="{v}"' for k, v in values.items())
+        xmp += ' tiff:Model="M3E" xmp:CreateDate="2026-11-20T10:31:05"'
+    return (b"\xff\xd8\xff\xe1" + exif + b"\xff\xe1<x:xmpmeta><rdf:Description "
+            + xmp.encode() + b"/></x:xmpmeta>" + b"\0" * 1000)
+
+
+@pytest.mark.parametrize("element", [False, True])
+def test_read_image_info(tmp_path, element):
+    path = tmp_path / "DJI_0001.JPG"
+    path.write_bytes(dji_image_with_metadata(element=element))
+    info = read_image_info(path)
+    assert (info.latitude, info.longitude) == pytest.approx(GODDARDS)
+    assert info.time == dt.datetime(2026, 11, 20, 10, 31, 5)
+    assert info.relative_altitude == 80.1 and info.absolute_altitude == 305.112
+    assert info.gimbal_pitch == -90 and info.gimbal_yaw == 97.6
+    assert info.rtk_flag == 50 and info.camera == "M3E"
+
+
+def test_read_image_info_reads_further_for_late_metadata(tmp_path):
+    path = tmp_path / "late.DNG"
+    path.write_bytes(b"\0" * 100_000 + dji_image_with_metadata())
+    assert read_image_info(path).latitude == pytest.approx(GODDARDS[0])
+    assert read_image_info(path, read_size=50_000).latitude is None
+
+
+def test_read_image_info_without_metadata(tmp_path):
+    path = tmp_path / "a.JPG"
+    path.write_bytes(b"no metadata")
+    assert read_image_info(path) == ImageInfo()
+    assert read_image_info(tmp_path / "missing.JPG") == ImageInfo()

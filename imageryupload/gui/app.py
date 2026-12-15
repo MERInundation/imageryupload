@@ -6,28 +6,32 @@ Start it with ``imageryupload gui [FOLDER]``, or
 The page has four parts:
 
 1. choose a folder of flight folders and scan it (sidebar);
-2. a table and map of the missions found;
-3. mission details (mission.yaml fields), shared by all missions or set per mission;
+2. a table of the missions found, and a map of every image;
+3. mission details (mission.yaml fields), shared by all missions or set per
+   mission, and the list of each mission's images;
 4. upload, to the cluster or to a local folder.
 
-Details entered here are kept for the browser session only. Use "Save details"
-in the sidebar to keep them as a YAML file that can be loaded here again. A
-team template for ``imageryupload upload --metadata`` (plain ``field: value``
-lines) can be loaded too; its values become the shared details.
+Images can be excluded from the upload, by clicking them on the map or by
+unticking them in a mission's image list. A flight left without images is not
+uploaded at all.
+
+Details and excluded images are kept for the browser session only. Use "Save
+details" in the sidebar to keep them as a YAML file that can be loaded here
+again. A team template for ``imageryupload upload --metadata`` (plain
+``field: value`` lines) can be loaded too; its values become the shared details.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import datetime as dt
-import functools
 import getpass
-import json
 import pathlib as pl
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 import streamlit as st
@@ -43,7 +47,8 @@ from imageryupload.errors import (
     MissionExistsError,
     VerificationError,
 )
-from imageryupload.location import find_location, get_zone, read_image_location, IMAGE_SUFFIXES
+from imageryupload.gui.image_map import image_map, map_data
+from imageryupload.location import IMAGE_SUFFIXES, ImageInfo, get_zone, read_image_info
 from imageryupload.metadata import (
     FIELD_LABELS,
     PURPOSES,
@@ -86,29 +91,12 @@ MISSION_COLOURS = [
     ("red", "#ec4647"),
 ]
 OTHER_COLOUR = ("grey", "#8c8c8c")
-MAP_HEIGHT = 520
-# Leaflet is bundled (static/) rather than loaded from a CDN, which some
-# networks block. Only the map tiles come from the internet.
-STATIC_DIR = pl.Path(__file__).with_name("static")
-BASE_MAPS = {
-    "Satellite": {
-        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/"
-        "MapServer/tile/{z}/{y}/{x}",
-        "attribution": "Imagery &copy; Esri, Maxar, Earthstar Geographics and the GIS "
-        "User Community",
-        "maxNativeZoom": 19,
-    },
-    "Streets": {
-        "url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-        "attribution": "&copy; <a href=\"https://www.openstreetmap.org/copyright\" "
-        "target=\"_blank\">OpenStreetMap</a> contributors",
-        "maxNativeZoom": 19,
-    },
-}
-# Images whose positions are read per flight for the map's flight paths.
-TRACK_IMAGES_PER_FLIGHT = 60
-# DJI writes the position near the start of each image (see location.py).
-TRACK_READ_SIZE = 256 * 1024
+# DJI writes an image's metadata near its start (see location.py); other images
+# are read up to this far.
+IMAGE_READ_SIZE = 256 * 1024
+# Images are read in parallel, which is faster on SSDs and network drives.
+IMAGE_READ_THREADS = 8
+RTK_STATUS = {0: "None", 16: "Single", 34: "Float", 50: "Fixed"}
 
 
 # --- Helpers that do not use Streamlit (tested directly) ------------------------
@@ -160,122 +148,54 @@ def mission_colour(index: int) -> tuple[str, str]:
     return MISSION_COLOURS[index] if index < len(MISSION_COLOURS) else OTHER_COLOUR
 
 
-@functools.cache
-def _leaflet() -> tuple[str, str]:
-    return (
-        (STATIC_DIR / "leaflet.css").read_text(encoding="utf-8"),
-        (STATIC_DIR / "leaflet.js").read_text(encoding="utf-8"),
-    )
+def image_key(flight: Flight, path: pl.Path) -> str:
+    """How an image is identified: its path relative to the mission folder, as
+    in Mission.files, e.g. ``DJI_202611201030_001_LakeX/DJI_0001.JPG``."""
+    return f"{flight.folder_name}/{path.relative_to(flight.path).as_posix()}"
 
 
-def map_html(missions: list[dict[str, Any]], height: int = MAP_HEIGHT) -> str:
-    """A self-contained Leaflet map page.
-
-    ``missions`` is a list of ``{"id", "colour", "flights", "track"}``, where
-    ``flights`` is a list of ``{"lat", "lon", "folder", "start", "files"}`` and
-    ``track`` a list of ``[lat, lon]`` image positions (may be empty).
-    """
-    css, js = _leaflet()
-    # "</" would end the script element early.
-    data = json.dumps({"missions": missions, "baseMaps": BASE_MAPS}).replace("</", "<\\/")
-    return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8">
-<style>{css}</style>
-<style>
-  html, body {{ margin: 0; height: {height}px; }}
-  #map {{ height: {height}px; border-radius: 8px; }}
-  .leaflet-container {{ font-family: "Source Sans Pro", "Segoe UI", sans-serif; }}
-  .leaflet-tooltip {{ font-size: 13px; line-height: 1.35; }}
-  .mission-label {{
-    font-size: 13px; font-weight: 600; color: #191919;
-    background: rgba(255, 255, 255, 0.92); border: none; padding: 2px 6px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
-  }}
-  .mission-label::before {{ display: none; }}
-</style>
-</head><body>
-<div id="map"></div>
-<script>{js}</script>
-<script>
-const data = {data};
-const esc = (text) => String(text).replace(/[&<>"']/g,
-  (c) => ({{"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}})[c]);
-const map = L.map("map", {{ zoomSnap: 0.5 }});
-const baseLayers = {{}};
-for (const [name, base] of Object.entries(data.baseMaps)) {{
-  baseLayers[name] = L.tileLayer(base.url, {{
-    attribution: base.attribution, maxNativeZoom: base.maxNativeZoom, maxZoom: 21,
-  }});
-}}
-baseLayers[Object.keys(baseLayers)[0]].addTo(map);
-L.control.layers(baseLayers, null, {{ collapsed: false }}).addTo(map);
-L.control.scale({{ imperial: false }}).addTo(map);
-
-// The map needs a view before anything can be drawn on it.
-const bounds = data.missions.flatMap(
-  (mission) => [...mission.track, ...mission.flights.map((f) => [f.lat, f.lon])]
-);
-map.fitBounds(bounds, {{ padding: [50, 50], maxZoom: 17 }});
-
-for (const mission of data.missions) {{
-  for (const position of mission.track) {{
-    L.circleMarker(position, {{
-      radius: 3, stroke: false, fillColor: mission.colour, fillOpacity: 0.85,
-    }}).bindTooltip(esc(mission.id)).addTo(map);
-  }}
-  for (const flight of mission.flights) {{
-    L.circleMarker([flight.lat, flight.lon], {{
-      radius: 7, color: "#ffffff", weight: 2, fillColor: mission.colour, fillOpacity: 1,
-    }}).bindTooltip(
-      `<b>${{esc(mission.id)}}</b><br>${{esc(flight.folder)}}<br>` +
-      `${{esc(flight.start)}}, ${{flight.files}} files`
-    ).addTo(map);
-  }}
-  if (mission.flights.length) {{
-    const lat = mission.flights.reduce((s, f) => s + f.lat, 0) / mission.flights.length;
-    const lon = mission.flights.reduce((s, f) => s + f.lon, 0) / mission.flights.length;
-    L.tooltip({{
-      permanent: true, direction: "top", offset: [0, -10], className: "mission-label",
-    }}).setLatLng([lat, lon]).setContent(esc(mission.id)).addTo(map);
-  }}
-}}
-</script>
-</body></html>"""
+def mission_images(mission: Mission) -> Iterator[tuple[str, Flight, pl.Path]]:
+    """``(key, flight, path)`` for every image in a mission."""
+    for flight in mission.flights:
+        for path in flight.files:
+            if path.suffix.lower() in IMAGE_SUFFIXES:
+                yield image_key(flight, path), flight, path
 
 
-def flight_track(flight: Flight, max_images: int = TRACK_IMAGES_PER_FLIGHT) -> list[tuple[float, float]]:
-    """Positions of up to ``max_images`` images spread evenly through a flight."""
-    images = [path for path in flight.files if path.suffix.lower() in IMAGE_SUFFIXES]
-    if len(images) > max_images:
-        step = len(images) / max_images
-        images = [images[int(i * step)] for i in range(max_images)]
-    positions = (read_image_location(path, TRACK_READ_SIZE) for path in images)
-    return [position for position in positions if position is not None]
+def image_problems(mission: Mission, excluded: set[str]) -> list[str]:
+    keys = [key for key, _, _ in mission_images(mission)]
+    if keys and all(key in excluded for key in keys):
+        return ["Every image is excluded, so there is nothing to upload."]
+    return []
 
 
 def load_details_file(data: bytes) -> dict[str, Any]:
     """Field values from a YAML details file (a template, or one saved here).
 
-    A file saved by this page has ``shared`` and ``missions`` sections; any
-    other file is treated as shared field values, like ``--metadata``.
+    A file saved by this page has ``shared``, ``missions`` and ``excluded``
+    (image keys) sections; any other file is treated as shared field values,
+    like ``--metadata``.
     """
     try:
         content = yaml.safe_load(data.decode("utf-8"))
     except (UnicodeDecodeError, yaml.YAMLError) as error:
         raise ValueError(f"Not a valid YAML file: {error}") from None
     if content is None:
-        return {"shared": {}, "missions": {}}
+        return {"shared": {}, "missions": {}, "excluded": []}
     if not isinstance(content, dict):
         raise ValueError("The file must contain 'field: value' lines.")
-    if set(content) <= {"shared", "missions"} and content:
+    if set(content) <= {"shared", "missions", "excluded"} and content:
         shared, missions = content.get("shared") or {}, content.get("missions") or {}
+        excluded = content.get("excluded") or []
     else:
-        shared, missions = content, {}
+        shared, missions, excluded = content, {}, []
     if not isinstance(shared, dict) or not isinstance(missions, dict):
         raise ValueError("'shared' and 'missions' must contain 'field: value' lines.")
+    if not isinstance(excluded, list) or not all(isinstance(k, str) for k in excluded):
+        raise ValueError("'excluded' must be a list of image paths.")
     if UPLOAD_SECTION in shared:
         raise ValueError(f"'{UPLOAD_SECTION}' is filled in automatically and cannot be set.")
-    return {"shared": shared, "missions": missions}
+    return {"shared": shared, "missions": missions, "excluded": excluded}
 
 
 # --- Page state -----------------------------------------------------------------
@@ -304,9 +224,13 @@ def _state() -> Any:
         # Per mission ID: field values, and an optional time zone override.
         state.own = {}
         state.timezones = {}
-        # Per flight folder path: first position, and sampled positions.
-        state.locations = {}
-        state.tracks = {}
+        # Per image path: (metadata, size in bytes).
+        state.images = {}
+        # Keys (see image_key) of images left out of the upload.
+        state.excluded = set()
+        # Changed when images are excluded or included other than in the image
+        # list, so that the list is drawn again from state.excluded.
+        state.image_list_version = 0
         state.results = {}
         state.scan = None
         state.initialised = True
@@ -325,6 +249,8 @@ def _command_line() -> argparse.Namespace:
 def _scan(state: Any) -> None:
     source = pl.Path(state.source_input.strip().strip('"'))
     max_gap = dt.timedelta(hours=state.get("max_gap_hours", DEFAULT_MAX_GAP / dt.timedelta(hours=1)))
+    if state.scan is None or state.scan.source != source:
+        state.images = {}
     try:
         missions, unnamed = group_flights(find_flights(source), max_gap=max_gap)
         state.scan = Scan(source, missions, unnamed)
@@ -355,18 +281,57 @@ def _browse(state: Any) -> None:
         _scan(state)
 
 
+def _read_image(path: pl.Path) -> tuple[ImageInfo, int]:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return read_image_info(path, IMAGE_READ_SIZE), size
+
+
+def _read_images(state: Any, scan: Scan) -> None:
+    """Read the metadata of every image not read yet, showing progress."""
+    paths = [path for mission in scan.missions for _, _, path in mission_images(mission)
+             if str(path) not in state.images]
+    if not paths:
+        return
+    bar = st.progress(0.0, text=f"Reading the metadata of {len(paths):,} images")
+    with concurrent.futures.ThreadPoolExecutor(IMAGE_READ_THREADS) as pool:
+        for done, (path, result) in enumerate(zip(paths, pool.map(_read_image, paths)), 1):
+            state.images[str(path)] = result
+            if done % 200 == 0:
+                bar.progress(done / len(paths),
+                             text=f"Reading image metadata: {done:,} of {len(paths):,}")
+    bar.empty()
+
+
+def _info(state: Any, path: pl.Path) -> ImageInfo:
+    return state.images.get(str(path), (ImageInfo(), 0))[0]
+
+
 def _location(state: Any, flight: Flight) -> tuple[float, float] | None:
-    key = str(flight.path)
-    if key not in state.locations:
-        state.locations[key] = find_location(flight.files)
-    return state.locations[key]
+    """Position of the flight's first image that has one."""
+    for path in flight.files:
+        if path.suffix.lower() in IMAGE_SUFFIXES:
+            info = _info(state, path)
+            if info.latitude is not None:
+                return info.latitude, info.longitude
+    return None
 
 
-def _track(state: Any, flight: Flight) -> list[tuple[float, float]]:
-    key = str(flight.path)
-    if key not in state.tracks:
-        state.tracks[key] = flight_track(flight)
-    return state.tracks[key]
+def _excluded_count(state: Any, mission: Mission) -> tuple[int, int]:
+    """``(excluded images, all images)`` in a mission."""
+    keys = [key for key, _, _ in mission_images(mission)]
+    return sum(key in state.excluded for key in keys), len(keys)
+
+
+def _set_included(state: Any, keys: list[str], include: bool, *, from_list: bool = False) -> None:
+    if include:
+        state.excluded.difference_update(keys)
+    else:
+        state.excluded.update(keys)
+    if not from_list:
+        state.image_list_version += 1
 
 
 def _fields(state: Any, mission: Mission) -> dict[str, Any]:
@@ -374,7 +339,8 @@ def _fields(state: Any, mission: Mission) -> dict[str, Any]:
 
 
 def _problems(state: Any, mission: Mission) -> list[str]:
-    return field_problems(_fields(state, mission), state.timezones.get(mission.mission_id))
+    return (field_problems(_fields(state, mission), state.timezones.get(mission.mission_id))
+            + image_problems(mission, state.excluded))
 
 
 # --- Widgets bound to stored values ----------------------------------------------
@@ -436,7 +402,8 @@ def _sidebar(state: Any) -> None:
         st.header("Details file")
         uploaded = st.file_uploader(
             "Load details (YAML)", type=["yaml", "yml"],
-            help="A team template of field values, or a file saved below.",
+            help="A team template of field values, or a file saved below (which also "
+            "lists the excluded images).",
         )
         if uploaded is not None and state.get("loaded_file") != uploaded.file_id:
             state.loaded_file = uploaded.file_id
@@ -448,6 +415,8 @@ def _sidebar(state: Any) -> None:
                 state.shared.update(details["shared"])
                 for mission_id, fields in details["missions"].items():
                     state.own.setdefault(mission_id, {}).update(fields or {})
+                if details["excluded"]:
+                    _set_included(state, details["excluded"], False)
                 _forget_widgets("field:")
                 st.success(f"Loaded {uploaded.name}")
         saved = {
@@ -457,6 +426,7 @@ def _sidebar(state: Any) -> None:
                 for mission_id, fields in state.own.items()
                 if (cleaned := {k: v for k, v in fields.items() if not is_blank(v)})
             },
+            "excluded": sorted(state.excluded),
         }
         st.download_button(
             "Save details", data=yaml.safe_dump(saved, sort_keys=False, allow_unicode=True),
@@ -481,11 +451,13 @@ def _missions_table(state: Any, scan: Scan) -> None:
         fields = _fields(state, mission)
         problems = _problems(state, mission)
         located = sum(_location(state, f) is not None for f in mission.flights)
+        excluded, images = _excluded_count(state, mission)
         rows.append({
             "Mission ID": upload_id(mission, fields),
             "Map colour": mission_colour(index)[0],
             "Start": mission.start_time,
             "Flights": len(mission.flights),
+            "Images": f"{images - excluded:,} of {images:,}" if excluded else f"{images:,}",
             "Files": mission.file_count,
             "Size": format_size(mission.size),
             "Site": fields.get("site", ""),
@@ -501,36 +473,45 @@ def _missions_table(state: Any, scan: Scan) -> None:
 
 
 def _map(state: Any, scan: Scan) -> None:
-    show_tracks = st.toggle(
-        "Show flight paths", help=f"Reads the position of up to {TRACK_IMAGES_PER_FLIGHT} "
-        "images per flight. Slower on SD cards.",
-    )
     missions = []
     for index, mission in enumerate(scan.missions):
-        flights, track = [], []
-        for flight in mission.flights:
-            if (position := _location(state, flight)) is None:
+        flights = [flight.folder_name for flight in mission.flights]
+        flight_index = {flight.folder_name: i for i, flight in enumerate(mission.flights)}
+        images = []
+        for _, flight, path in mission_images(mission):
+            info = _info(state, path)
+            if info.latitude is None:
                 continue
-            flights.append({
-                "lat": position[0], "lon": position[1], "folder": flight.folder_name,
-                "start": f"{flight.start_time:%Y-%m-%d %H:%M}", "files": len(flight.files),
-            })
-            if show_tracks:
-                track += [list(p) for p in _track(state, flight)]
-        if flights:
+            images.append([
+                round(info.latitude, 7), round(info.longitude, 7),
+                flight_index[flight.folder_name], path.relative_to(flight.path).as_posix(),
+                f"{info.time:%Y-%m-%d %H:%M:%S}" if info.time else None,
+            ])
+        if images:
+            label = [sum(i[0] for i in images) / len(images),
+                     sum(i[1] for i in images) / len(images)]
             missions.append({
                 "id": upload_id(mission, _fields(state, mission)),
-                "colour": mission_colour(index)[1], "flights": flights, "track": track,
+                "colour": mission_colour(index)[1], "flights": flights, "images": images,
+                "label": label,
             })
 
     if not missions:
         st.info("No GPS positions were found in the images, so there is nothing to map.")
         return
-    st.iframe(map_html(missions), height=MAP_HEIGHT + 10)
+
+    def on_selection() -> None:
+        selection = st.session_state["image_map"]["selection"]
+        if selection:
+            _set_included(state, list(selection["keys"]), bool(selection["include"]))
+
+    image_map(map_data(missions, state.excluded), key="image_map", on_selection=on_selection)
     st.caption(
-        "Large dots mark each flight's first image with a position, in the colour shown "
-        "in the table above; labels sit at the centre of each mission. Hover over a dot "
-        "for details. Switch between satellite imagery and streets at the top right."
+        "Each dot is an image, in its mission's colour (see the table above). Click an "
+        "image to exclude it from the upload (it becomes a dark ring), or click it again "
+        "to include it. Use Exclude area or Include area on the map, then drag a rectangle, "
+        "to do the same for many images at once. Hover over an image for details. Switch "
+        "between satellite imagery and streets at the top right."
     )
 
 
@@ -587,6 +568,7 @@ def _mission_details(state: Any, scan: Scan) -> None:
                 {
                     "Flight folder": f.folder_name,
                     "Start": f.start_time,
+                    "Images included": _flight_images_included(state, f),
                     "Files": len(f.files),
                     "Size": format_size(f.size),
                     "Latitude": (loc := _location(state, f)) and round(loc[0], 6),
@@ -601,14 +583,109 @@ def _mission_details(state: Any, scan: Scan) -> None:
             fields = _fields(state, mission)
             try:
                 metadata = build_mission_metadata(
-                    mission, fields, mission_id=upload_id(mission, fields),
+                    mission.without_files(state.excluded), fields,
+                    mission_id=upload_id(mission, fields),
                     timezone=state.timezones.get(mission.mission_id) or None,
                 )
-            except ImageryUploadError as error:
+            except (ImageryUploadError, ValueError) as error:
                 st.info(f"Complete the details to see mission.yaml. {error}")
             else:
                 st.code(dump_metadata(metadata), language="yaml")
                 st.caption("mission_uid and flight fingerprints are added during the upload.")
+
+    _image_list(state, mission)
+
+
+def _flight_images_included(state: Any, flight: Flight) -> str:
+    keys = [image_key(flight, p) for p in flight.files if p.suffix.lower() in IMAGE_SUFFIXES]
+    included = sum(key not in state.excluded for key in keys)
+    if keys and not included:
+        return f"None of {len(keys):,}: not uploaded"
+    return f"{included:,} of {len(keys):,}"
+
+
+def _image_list(state: Any, mission: Mission) -> None:
+    excluded, total = _excluded_count(state, mission)
+    st.markdown(f"**Images** ({total - excluded:,} of {total:,} included)")
+    if not total:
+        st.caption("This mission has no images.")
+        return
+    left, middle, right = st.columns([3, 2, 3], vertical_alignment="bottom")
+    flight_filter = left.selectbox(
+        "Show flight", ["All flights"] + [f.folder_name for f in mission.flights],
+        key=f"image_flight:{mission.mission_id}",
+    )
+    only_excluded = middle.toggle("Only excluded images", key=f"image_excluded:{mission.mission_id}")
+
+    rows, keys = [], []
+    for key, flight, path in mission_images(mission):
+        if flight_filter != "All flights" and flight.folder_name != flight_filter:
+            continue
+        if only_excluded and key not in state.excluded:
+            continue
+        info, size = state.images.get(str(path), (ImageInfo(), 0))
+        keys.append(key)
+        rows.append({
+            "Include": key not in state.excluded,
+            "Flight": flight.folder_name,
+            "File": path.relative_to(flight.path).as_posix(),
+            "Taken": info.time,
+            "Latitude": info.latitude,
+            "Longitude": info.longitude,
+            "Height (m)": info.relative_altitude,
+            "Altitude (m)": info.absolute_altitude,
+            "Gimbal pitch (°)": info.gimbal_pitch,
+            "RTK": RTK_STATUS.get(info.rtk_flag, info.rtk_flag),
+            "Camera": info.camera,
+            "Size": format_size(size),
+        })
+
+    with right:
+        include_all, exclude_all = st.columns(2)
+        include_all.button(
+            "Include all shown", on_click=_set_included, args=(state, keys, True),
+            disabled=not keys, width="stretch",
+        )
+        exclude_all.button(
+            "Exclude all shown", on_click=_set_included, args=(state, keys, False),
+            disabled=not keys, width="stretch",
+        )
+    if not rows:
+        st.caption("No images to show.")
+        return
+
+    editor_key = (f"images:{mission.mission_id}:{flight_filter}:{only_excluded}:"
+                  f"{state.image_list_version}")
+
+    def on_edit() -> None:
+        edits = st.session_state[editor_key]["edited_rows"]
+        for include in (True, False):
+            changed = [keys[int(row)] for row, values in edits.items()
+                       if values.get("Include") is include]
+            # When only excluded images are shown, an included image leaves the
+            # list, so the list must be drawn again.
+            _set_included(state, changed, include, from_list=not only_excluded)
+
+    st.data_editor(
+        rows, key=editor_key, on_change=on_edit, hide_index=True, width="stretch",
+        height=min(36 + 35 * len(rows), 420),
+        disabled=[name for name in rows[0] if name != "Include"],
+        column_config={
+            "Include": st.column_config.CheckboxColumn(
+                help="Untick to leave the image out of the upload."),
+            "Taken": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm:ss"),
+            "Latitude": st.column_config.NumberColumn(format="%.6f"),
+            "Longitude": st.column_config.NumberColumn(format="%.6f"),
+            "Height (m)": st.column_config.NumberColumn(
+                format="%.1f", help="Height above the take-off point."),
+            "Altitude (m)": st.column_config.NumberColumn(format="%.1f"),
+            "Gimbal pitch (°)": st.column_config.NumberColumn(
+                format="%.1f", help="-90 is straight down."),
+        },
+    )
+    st.caption("Untick an image to leave it out of the upload. A flight left without "
+               "images is not uploaded at all, including its other files such as the "
+               "MRK and RTK files.")
 
 
 def _upload_section(state: Any, scan: Scan) -> None:
@@ -722,6 +799,11 @@ def _upload_one(state: Any, mission: Mission, destination: Destination, verify: 
             bar.progress(fraction, text=f"{stage}: {format_size(done)} of {format_size(total)}")
 
         try:
+            excluded, _ = _excluded_count(state, mission)
+            if excluded:
+                st.text(f"Leaving out {excluded:,} excluded image(s)")
+            # Without the excluded images (and flights left without images).
+            mission = mission.without_files(state.excluded)
             metadata = build_mission_metadata(
                 mission, fields, mission_id=mission_id,
                 timezone=state.timezones.get(mission.mission_id) or None,
@@ -744,7 +826,7 @@ def _upload_one(state: Any, mission: Mission, destination: Destination, verify: 
         except MissionExistsError as error:
             st.text(str(error))
             result, outcome = ("Already uploaded", "complete") if error.same_files else ("Clash", "error")
-        except (VerificationError, ImageryUploadError) as error:
+        except (VerificationError, ImageryUploadError, ValueError) as error:
             st.text(f"Error: {error}")
             result, outcome = "Failed", "error"
         except (OSError, EOFError, paramiko.SSHException) as error:
@@ -775,8 +857,8 @@ def main() -> None:
         st.warning(f"No named missions found in {scan.source}.")
     else:
         st.subheader(f"{len(scan.missions)} mission(s) in {scan.source}")
-        with st.spinner("Reading GPS positions from the images"):
-            _missions_table(state, scan)
+        _read_images(state, scan)
+        _missions_table(state, scan)
     if scan.unnamed:
         with st.expander(f"{len(scan.unnamed)} flight folder(s) without a mission name were skipped"):
             st.write("Add a name to the end of the folder name (e.g. "

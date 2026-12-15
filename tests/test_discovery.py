@@ -87,3 +87,30 @@ def test_duplicate_flight_folders_are_rejected(tmp_path):
 def test_missing_source(tmp_path):
     with pytest.raises(NotADirectoryError):
         find_flights(tmp_path / "missing")
+
+
+def test_mission_without_files(source):
+    (lake, _), _ = group_flights(find_flights(source))
+    first, second = lake.flights
+    trimmed = lake.without_files({"DJI_202611201030_001_LakeX/DJI_0002.JPG"})
+    assert trimmed.mission_id == lake.mission_id
+    assert [path for path, _ in trimmed.files] == [
+        "DJI_202611201030_001_LakeX/DJI_0001.JPG",
+        "DJI_202611201105_002_LakeX/DJI_0001.JPG",
+        "DJI_202611201105_002_LakeX/sub/DJI_0003.MRK",
+    ]
+    assert trimmed.flights[0].size == len(b"image one")
+    # The original is unchanged, and checksums are shared with it.
+    assert lake.file_count == 4
+    assert trimmed.flights[0].checksums is first.checksums
+    assert trimmed.flights[1] is second
+    assert lake.without_files(set()) is lake
+
+
+def test_flight_without_images_is_left_out_with_its_other_files(source):
+    (lake, _), _ = group_flights(find_flights(source))
+    trimmed = lake.without_files({"DJI_202611201105_002_LakeX/DJI_0001.JPG"})
+    assert [f.folder_name for f in trimmed.flights] == ["DJI_202611201030_001_LakeX"]
+    assert trimmed.mission_id == lake.mission_id
+    with pytest.raises(ValueError, match="Every image"):
+        lake.without_files({path for path, _ in lake.files})

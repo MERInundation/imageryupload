@@ -16,7 +16,7 @@ import functools
 import os
 import pathlib as pl
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -85,6 +85,16 @@ class Flight:
     def size(self) -> int:
         return sum(path.stat().st_size for path in self.files)
 
+    def with_files(self, files: Iterable[pl.Path]) -> Flight:
+        """A copy of this flight containing only ``files`` (some of its own files).
+
+        Checksums are shared with the original, so files are not read twice.
+        """
+        flight = Flight(self.path, self.start_time, self.number, self.mission_name)
+        flight.checksums = self.checksums
+        flight.__dict__["files"] = sorted(files)
+        return flight
+
 
 @dataclasses.dataclass(eq=False)
 class Mission:
@@ -131,6 +141,33 @@ class Mission:
             for flight in self.flights
             for path in flight.files
         ]
+
+    def without_files(self, excluded: Collection[str]) -> Mission:
+        """A copy of the mission without the files in ``excluded``, given as
+        paths relative to the mission folder (as in :attr:`files`).
+
+        A flight left without any of its images is left out entirely, with its
+        other files (such as the MRK and RTK files). The copy keeps this
+        mission's ID. Raises ValueError if no flight is left.
+        """
+        if not excluded:
+            return self
+        from .location import IMAGE_SUFFIXES
+
+        flights = []
+        for flight in self.flights:
+            kept = [
+                path for path in flight.files
+                if f"{flight.folder_name}/{path.relative_to(flight.path).as_posix()}"
+                not in excluded
+            ]
+            had_images = any(p.suffix.lower() in IMAGE_SUFFIXES for p in flight.files)
+            if had_images and not any(p.suffix.lower() in IMAGE_SUFFIXES for p in kept):
+                continue
+            flights.append(flight if len(kept) == len(flight.files) else flight.with_files(kept))
+        if not flights:
+            raise ValueError(f"Every image in mission {self.mission_id} is excluded.")
+        return Mission(self.name, flights, mission_id=self.mission_id)
 
     @property
     def file_count(self) -> int:
